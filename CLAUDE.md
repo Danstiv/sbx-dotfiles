@@ -19,7 +19,7 @@ Everything Python goes through `uv run` (see the global CLAUDE.md); there is no 
 
 ```bash
 # mcp_gateway (cwd: mcp_gateway/)
-uv run pytest                                  # 35 tests, ~13s
+uv run pytest                                  # 38 tests, ~15s
 uv run pytest tests/test_gate.py -q            # one file
 uv run pytest tests/test_e2e.py::test_a_json_rpc_batch_is_refused -q   # one test
 uv run -m daemon [-v] [-d|--stop|--status]     # the gate
@@ -54,7 +54,7 @@ mitmproxy is used as a library, not as a `mitmdump` subprocess.
 - **Decisions are keyed by `(sandbox, host, tool)`.** The host is in the key because tool names collide across MCP servers (`get_issue` exists in both Linear and GitHub).
 - **Only `tools/call` is gated.** `initialize`, `tools/list`, notifications and OAuth pass through, reported as `passthrough` events.
 - **Requests are buffered and parsed; responses never are.** MCP answers over `text/event-stream` and may hold a stream open forever — `responseheaders` sets `flow.response.stream = True`. Bodies over `MAX_BODY` (1 MB) are refused rather than waved through, and a JSON array (a JSON-RPC batch) is refused rather than forwarded.
-- **`policy.json` is hot-reloaded; `config.json` and `tokens.json` are read once.** The split is by whether a setting can change under a running process — ports are bound at startup, a credential re-read is one more moment it is on disk. A policy edit that does not parse leaves the last good policy in force. `watch_policy` polls as well as traffic, because `allow_hosts` is consulted when a connection opens, so a newly added host would otherwise never produce a call to trigger the re-read.
+- **`policy.json` is hot-reloaded; `config.json`, `tokens.json` and `upstream-proxy-auth.txt` are read once.** The split is by whether a setting can change under a running process — ports are bound at startup, a credential re-read is one more moment it is on disk. A policy edit that does not parse leaves the last good policy in force. `watch_policy` polls as well as traffic, because `allow_hosts` is consulted when a connection opens, so a newly added host would otherwise never produce a call to trigger the re-read.
 - **Never fail open.** An unreadable `decisions.json` means "ask about everything"; upstream TLS verification is never disabled.
 
 `data/` is gitignored whole; `examples/` holds the copies to seed it from. Editing `examples/policy.json` or `examples/config.json` does not affect a running gate — the user's `data/` is what is read.

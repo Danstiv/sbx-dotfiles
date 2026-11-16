@@ -18,6 +18,7 @@ from .config import (
     PolicyFile,
     read_secret,
     read_tokens,
+    read_upstream_proxy_auth,
 )
 from .control import ControlServer
 
@@ -84,6 +85,10 @@ async def run(config: Config, secret: str) -> None:
         opts.update(confdir=str(config.mitmproxy_config_dir))
     if config.upstream_ca is not None:
         opts.update(ssl_verify_upstream_trusted_ca=str(config.upstream_ca))
+    upstream_proxy_auth = None
+    if config.upstream_proxy is not None:
+        opts.update(mode=[f"upstream:{config.upstream_proxy}"])
+        upstream_proxy_auth = read_upstream_proxy_auth(config.upstream_proxy_auth_path)
 
     def on_policy_reload(policy: Policy) -> None:
         """Keep what mitmproxy intercepts in step with what the gate gates."""
@@ -111,9 +116,14 @@ async def run(config: Config, secret: str) -> None:
         with_termlog=False,
         with_dumper=False,
     )
+    # upstream_auth belongs to an addon, so the option exists only from here on.
+    if upstream_proxy_auth is not None:
+        opts.update(upstream_auth=upstream_proxy_auth)
     master.addons.add(GateAddon(policy, control.gate, control.publish, tokens))
 
     logger.info(f"proxy on {config.proxy_host}:{config.proxy_port}")
+    if config.upstream_proxy is not None:
+        logger.info(f"going out through {config.upstream_proxy}")
     await asyncio.gather(master.run(), control.serve_forever(), watch_policy(policy))
 
 

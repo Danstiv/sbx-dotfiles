@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # A body this size is refused rather than inspected: the gate has to parse what
 # it approves, and waving through what it cannot read defeats the point.
@@ -34,6 +35,15 @@ class ConfigError(Exception):
 
 def _expand(value: str) -> Path:
     return Path(value).expanduser()
+
+
+def _check_proxy_url(value: Any) -> str:
+    url = urlsplit(value) if isinstance(value, str) else None
+    if url is None or url.scheme not in ("http", "https") or not url.hostname:
+        raise ConfigError(f'"upstream-proxy" must be an http(s)://host:port URL, not {value!r}')
+    if url.username is not None or url.password is not None:
+        raise ConfigError('"upstream-proxy" carries no credentials — put them in upstream-proxy-auth.txt')
+    return value
 
 
 def _read_json_object(path: Path, remedy: str) -> dict[str, Any]:
@@ -157,6 +167,10 @@ class Config:
     # what the system already trusts.
     upstream_ca: Path | None = None
 
+    # An HTTP(S) proxy that every outgoing connection goes through, gated and
+    # tunnelled alike. Its credentials, if any, are in upstream-proxy-auth.txt.
+    upstream_proxy: str | None = None
+
     @property
     def policy_path(self) -> Path:
         return self.root / "policy.json"
@@ -176,6 +190,10 @@ class Config:
     @property
     def tokens_path(self) -> Path:
         return self.root / "tokens.json"
+
+    @property
+    def upstream_proxy_auth_path(self) -> Path:
+        return self.root / "upstream-proxy-auth.txt"
 
     @property
     def pid_path(self) -> Path:
@@ -203,6 +221,7 @@ class Config:
             "control_port": if_set(control.get("port"), int),
             "mitmproxy_config_dir": if_set(raw.get("mitmproxy-config-dir"), _expand),
             "upstream_ca": if_set(raw.get("upstream-ca"), _expand),
+            "upstream_proxy": if_set(raw.get("upstream-proxy"), _check_proxy_url),
         }
         return cls(
             root=path.parent,
@@ -224,6 +243,23 @@ def read_tokens(path: Path) -> dict[str, str]:
         if not isinstance(token, str):
             raise ConfigError(f"{path}: the value for {host} must be a token string")
     return raw
+
+
+def read_upstream_proxy_auth(path: Path) -> str | None:
+    """`user:password` for the upstream proxy, sent as Basic auth.
+
+    Read once, at startup, for the same reason as the tokens. Absent, the
+    proxy is asked without credentials.
+    """
+    try:
+        auth = path.read_text("utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
+    if ":" not in auth[1:]:
+        raise ConfigError(f"{path} must hold user:password on one line")
+    return auth
 
 
 def read_secret(path: Path) -> str:

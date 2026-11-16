@@ -18,9 +18,11 @@ from daemon.main import run
 from daemon.config import MAX_BODY, Config
 
 from .fake_mcp import FakeMCP, issue_certs
+from .fake_proxy import FakeProxy
 
 SECRET = "test-secret"
 TOKEN = "s3cret-token"
+PROXY_AUTH = "gate:pr0xy-pass"
 
 
 def free_port() -> int:
@@ -68,6 +70,14 @@ class Operator:
 
 
 @pytest.fixture
+def upstream_proxy():
+    """A proxy the gate has to go out through. Asking for it is what makes the
+    stand use it."""
+    with FakeProxy(PROXY_AUTH) as proxy:
+        yield proxy
+
+
+@pytest.fixture
 async def stand(tmp_path, request):
     """Proxy + gate + control socket in front of a real HTTPS server.
 
@@ -82,6 +92,10 @@ async def stand(tmp_path, request):
         (tmp_path / "tokens.json").write_text(
             json.dumps({"localhost": TOKEN}), "utf-8"
         )
+    via = None
+    if "upstream_proxy" in request.fixturenames:
+        via = f"http://127.0.0.1:{request.getfixturevalue('upstream_proxy').port}"
+        (tmp_path / "upstream-proxy-auth.txt").write_text(PROXY_AUTH + "\n", "utf-8")
     with FakeMCP(server_pem) as upstream:
         mitm_dir = tmp_path / "mitm"
         config = Config(
@@ -90,6 +104,7 @@ async def stand(tmp_path, request):
             control_port=free_port(),
             mitmproxy_config_dir=mitm_dir,
             upstream_ca=ca_pem,
+            upstream_proxy=via,
         )
         config.policy_path.write_text(json.dumps({
             "hosts": ["localhost"],
@@ -427,3 +442,35 @@ async def test_nothing_is_attached_when_no_token_is_configured(stand):
     await pending
 
     assert upstream.authorization == [None]
+
+
+async def test_a_gated_call_goes_out_through_the_upstream_proxy(upstream_proxy, stand):
+    config, upstream, client, operator = stand
+    pending = asyncio.create_task(
+        post(client, upstream.port, call("save_issue"))
+    )
+    held = await operator.next_of(protocol.Message.REQUEST)
+    await operator.answer(held["request"]["id"], "once")
+
+    response = await pending
+    assert response.json()["result"]["content"][0]["text"] == "did the thing"
+    # FakeProxy turns away a CONNECT without the credentials, so getting here
+    # also proves they were sent.
+    assert upstream_proxy.connects == [f"localhost:{upstream.port}"]
+
+
+async def test_a_tunnelled_host_goes_out_through_the_upstream_proxy(tmp_path, upstream_proxy, stand):
+    """127.0.0.1 is not in the policy: the gate neither decrypts nor holds it,
+    but it still has to leave by the only way out."""
+    config, upstream, client, operator = stand
+    async with httpx.AsyncClient(
+        proxy=f"http://127.0.0.1:{config.proxy_port}",
+        verify=str(tmp_path / "ca.pem"),  # the server's own CA: nothing re-signed it
+        timeout=20.0,
+    ) as direct:
+        body = call("save_issue")
+        response = await direct.post(f"https://127.0.0.1:{upstream.port}/mcp", json=body)
+
+    assert response.status_code == 200
+    assert upstream.seen == [body]
+    assert upstream_proxy.connects == [f"127.0.0.1:{upstream.port}"]

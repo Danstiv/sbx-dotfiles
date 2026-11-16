@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from daemon.config import ConfigError, Policy, PolicyFile
+from daemon.config import Config, ConfigError, Policy, PolicyFile
 
 
 def write_policy(path, **overrides):
@@ -65,6 +65,17 @@ def test_only_the_gated_hosts_are_intercepted():
     assert not any(re.match(p, "mcpxlinear.app:443") for p in patterns)
     # And a suffix match is not enough: only the host itself.
     assert not any(re.match(p, "evil.com:443") for p in patterns)
+
+
+def test_upstream_proxy_credentials_stay_out_of_config_json(tmp_path):
+    """config.json is the file that gets copied around; the password is not."""
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"upstream-proxy": "http://user:pw@proxy:3128"}), "utf-8")
+    with pytest.raises(ConfigError, match="upstream-proxy-auth.txt"):
+        Config.load(path)
+
+    path.write_text(json.dumps({"upstream-proxy": "http://proxy:3128"}), "utf-8")
+    assert Config.load(path).upstream_proxy == "http://proxy:3128"
 
 
 def test_a_reload_reaches_whoever_asked_to_be_told(tmp_path):

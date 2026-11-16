@@ -6,6 +6,7 @@ code that ships.
 """
 
 import datetime
+import ipaddress
 import json
 import ssl
 import threading
@@ -20,7 +21,12 @@ from daemon.addon import SANDBOX_HEADER
 
 
 def issue_certs(directory: Path, hostname: str = "localhost") -> tuple[Path, Path]:
-    """Write a CA and a server certificate. Returns (ca.pem, server.pem)."""
+    """Write a CA and a server certificate. Returns (ca.pem, server.pem).
+
+    Key usage and key identifiers are there for Python's strict verification,
+    which a client reaching this server through a tunnel (not re-signed by
+    mitmproxy) applies.
+    """
     now = datetime.datetime.now(datetime.UTC)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "mcp-gateway test CA")])
@@ -33,6 +39,15 @@ def issue_certs(directory: Path, hostname: str = "localhost") -> tuple[Path, Pat
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=True, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
         .sign(ca_key, hashes.SHA256())
     )
 
@@ -46,7 +61,16 @@ def issue_certs(directory: Path, hostname: str = "localhost") -> tuple[Path, Pat
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(
-            x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False
+            # The IP lets a client reach the server as 127.0.0.1, a host the
+            # gate does not intercept, and still verify it.
+            x509.SubjectAlternativeName(
+                [x509.DNSName(hostname), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
         )
         .sign(ca_key, hashes.SHA256())
     )

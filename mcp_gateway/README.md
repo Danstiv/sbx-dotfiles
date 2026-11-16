@@ -185,6 +185,7 @@ All of these live in `data/`, which is gitignored whole:
 | `decisions.json` | the daemon | remembered "always" answers |
 | `secret.txt` | the daemon | control-socket token, generated on first run |
 | `tokens.json` | you, optional | a bearer token per host, attached on the way out |
+| `upstream-proxy-auth.txt` | you, optional | `user:password` for the upstream proxy |
 | `audit.jsonl` | the daemon | every call held and every decision taken |
 | `daemon.pid` | the daemon | whom `--stop` stops, written when started with `-d` |
 | `daemon.log` | the daemon | its console output when started with `-d` |
@@ -199,7 +200,29 @@ leaves the last good policy in force, with one line in the log.
 
 `config.json` is the wiring the process bound to at startup: changing a port
 means restarting it. So is `tokens.json` — a credential that could change under
-a running daemon would be one more moment where it is on disk being read.
+a running daemon would be one more moment where it is on disk being read — and
+`upstream-proxy-auth.txt`, for the same reason.
+
+## Going out through a proxy
+
+If the host itself has to reach the internet through an HTTP proxy, name it in
+`config.json`:
+
+```json
+{
+  "proxy": {"host": "127.0.0.1", "port": 8080},
+  "control": {"host": "127.0.0.1", "port": 8765},
+  "upstream-proxy": "http://proxy.corp:3128"
+}
+```
+
+Every outgoing connection then goes through it as a `CONNECT`: gated hosts,
+whose TLS the daemon still terminates and whose certificates it still
+verifies, and tunnelled ones alike — there is no per-host exception. If the
+proxy wants a login, put `user:password` in `data/upstream-proxy-auth.txt`; it
+is sent as Basic auth, the only scheme mitmproxy speaks to a proxy. The URL
+itself refuses credentials, so they never end up in the file that gets copied
+from `examples/`. `HTTPS_PROXY` and the Windows system proxy are not read.
 
 ## Authenticating without OAuth
 
