@@ -27,9 +27,32 @@ set -u
 source /opt/sbx/shim-lib.sh
 real=$(resolve_real "$0") || exit $?
 
+# Where uv starts looking for the project: --directory (or UV_WORKING_DIR), then
+# --project relative to it. Missing either, uv would put the venv in
+# <project>/.venv — on the workspace, where it can wreck the host's own venv.
+# Arguments are scanned up to `--` without knowing which options take values,
+# so `uv run tool --project x` is misread; that only picks another venv under
+# ~/.venvs.
+start_dir() {
+  local directory=${UV_WORKING_DIR:-} project= dir=$PWD
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --) break ;;
+      --directory) directory=${2:-}; shift ;;
+      --directory=*) directory=${1#*=} ;;
+      --project) project=${2:-}; shift ;;
+      --project=*) project=${1#*=} ;;
+    esac
+    shift
+  done
+  if [ -n "$directory" ]; then dir=$(CDPATH= cd -- "$directory" && pwd) || return 1; fi
+  if [ -n "$project" ]; then dir=$(CDPATH= cd -- "$dir" && CDPATH= cd -- "$project" && pwd) || return 1; fi
+  printf '%s' "$dir"
+}
+
 # Walk up to the project root: the nearest directory holding pyproject.toml.
 project_root() {
-  local dir=$PWD
+  local dir=$1
   while [ "$dir" != "/" ]; do
     [ -f "$dir/pyproject.toml" ] && { printf '%s' "$dir"; return 0; }
     dir=$(dirname "$dir")
@@ -38,7 +61,7 @@ project_root() {
 }
 
 if [ -z "${UV_PROJECT_ENVIRONMENT:-}" ]; then
-  if root=$(project_root); then
+  if start=$(start_dir "$@" 2>/dev/null) && root=$(project_root "$start"); then
     # Readable but collision-free: the repo name plus a hash of its full path.
     name=$(basename "$root")-$(printf '%s' "$root" | sha1sum | cut -c1-12)
     export UV_PROJECT_ENVIRONMENT="${SBX_VENV_DIR:-$HOME/.venvs}/$name"
