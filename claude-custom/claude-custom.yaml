@@ -1,0 +1,140 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: workload
+displayName: Claude (custom)
+description: >-
+  Claude Code with personal config (settings.json, status line, CLAUDE.md)
+  laid out under ~/.claude.
+
+# A workload of its own rather than sbx's built-in claude kit, whose launch
+# carries --dangerously-skip-permissions and whose install hook seeds
+# settings.json with defaultMode: bypassPermissions. The network, credential
+# and MCP-registration blocks are copied from that kit's v3 spec; when sbx
+# changes them, nothing propagates here by itself.
+
+args:
+  # Handed to the dockerfile as the release to install. Bump it to update:
+  # sbx rebuilds a source kit only when its files or args change.
+  version:
+    default: "2.1.340"
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: Claude Code release baked into the image
+    buildArg: CLAUDE_VERSION
+  # Picked per sandbox at creation: `--kit-arg mcp=on`. sbx
+  # always provisions a gateway and injects MCP_GATEWAY_URL — there is no way
+  # to turn that off — so "off" only keeps the server out of the agent's
+  # config; the endpoint stays reachable from inside the VM.
+  mcp:
+    default: "off"
+    enum: ["on", "off"]
+    description: >-
+      Register the sbx MCP gateway with claude. "off" leaves the sandbox with
+      no MCP server configured.
+
+provides: ["claude@${{ kit.args.version }}"]
+
+capabilities:
+  # sbx launches the agent from the image's ENTRYPOINT + CMD (see the
+  # dockerfile) and supplies WORKSPACE_DIR, SANDBOX_NAME and IS_SANDBOX.
+  - type: com.docker.sandbox/sbx@1
+
+  # The base image's start-docker label asks for the same engine on runtimes
+  # that do not implement this capability yet.
+  - type: com.docker.sandbox/dockerd@1
+    optional: true
+    description: Docker Engine inside the sandbox
+
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - api.anthropic.com:443
+          - platform.claude.com:443
+          - downloads.claude.ai:443
+          - claude.com:443
+          - mcp-proxy.anthropic.com:443
+          # /remote-control and /teleport relay.
+          - bridge.claudeusercontent.com:443
+          # http_player on the host, for the sound hooks — see README.
+          - localhost:57919
+
+  # Optional: claude runs without any binding (it falls back to /login), and
+  # a required entry would warn at create on a healthy OAuth setup.
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    description: Anthropic API access (API key or claude.ai OAuth)
+    config:
+      service: anthropic
+      phase: runtime
+      apiKey:
+        name: ANTHROPIC_API_KEY
+        # Every inject domain must be in the runtime allow list above.
+        inject:
+          - {domain: api.anthropic.com, header: x-api-key, format: "%s"}
+          - {domain: mcp-proxy.anthropic.com, header: x-api-key, format: "%s"}
+      oauth:
+        tokenEndpoint: {host: platform.claude.com, path: /v1/oauth/token}
+        sentinels:
+          accessToken: sk-ant-oat01-proxy-managed
+          refreshToken: sk-ant-ort01-proxy-managed
+        # expiresAt renders as a JSON number, scopes as an array, and
+        # primaryApiKey is omitted when no key is captured.
+        credentialFile:
+          path: ~/.claude/.credentials.json
+          structure:
+            claudeAiOauth:
+              accessToken: "{{.AccessToken}}"
+              refreshToken: "{{.RefreshToken}}"
+              expiresAt: "{{.ExpiresAt}}"
+              scopes: "{{.Scopes}}"
+            primaryApiKey: "{{.PrimaryApiKey}}"
+
+  # Hooks see only the variables listed in their `env` (plus PATH, HOME and
+  # a few other baseline names); anything unlisted is silently absent.
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      # Install hooks finish during create, before the first session reads
+      # its config — the permission mode is resolved once, at session start.
+      install:
+        # The image ships ~/.claude.json root-owned; init-config.py writes it.
+        - command: chown agent:agent /home/agent/.claude.json 2>/dev/null || true
+          user: "0"
+          description: Make ~/.claude.json writable by the agent user
+        - command: ["python3", "/opt/sbx/init-config.py"]
+          user: "1000"
+          env: [WORKSPACE_DIR, SANDBOX_NAME]
+          description: Lay out ~/.claude before the first session reads it
+        # `claude mcp add` exits 1 on an existing name (it is not an
+        # idempotent rewrite), hence `|| true`.
+        - command: |
+            set -e
+            [ "${{ kit.args.mcp }}" = "on" ] || exit 0
+            [ -n "$MCP_GATEWAY_URL" ] || exit 0
+            export PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH"
+            claude mcp add mcp-gateway "$MCP_GATEWAY_URL" \
+              --transport http \
+              --scope user \
+              --header "Authorization: Bearer $MCP_SENTINEL_TOKEN_NAME" || true
+          user: agent
+          env: [MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
+          description: Register the sandbox MCP gateway with claude
+      # Startup hooks run on every boot, alongside the agent rather than
+      # before it.
+      startup:
+        # Covers restarts and the steps ahead of the idempotence marker.
+        - command: ["python3", "/opt/sbx/init-config.py"]
+          user: "1000"
+          env: [WORKSPACE_DIR, SANDBOX_NAME]
+          description: Re-apply config on restart
+        - command: ["bash", "/opt/sbx/cache-trim.sh"]
+          user: "0"
+          background: true
+          description: Trim the page cache so memory goes back to the host
+      # Read by docker-backup/docker-restore from an ordinary shell.
+      files:
+        - path: /home/agent/.sbx-workdir
+          content: "${{ kit.env.WORKSPACE_DIR }}"
+
+# No agent-context: sbx would write it to a CLAUDE.md next to the workspace.
+# The uv/venv note lives in the personal CLAUDE.md instead (see
+# scripts/CLAUDE.md.example).

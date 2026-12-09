@@ -19,6 +19,22 @@ RUN apt-get update \
 USER agent
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 
+# The release the kit's `version` arg names, in the native installer's layout
+# (the base image ships an older one the same way). The final check keeps the
+# kit's `provides` honest.
+ARG CLAUDE_VERSION
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64) platform=linux-x64 ;; \
+      arm64) platform=linux-arm64 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && bin="$HOME/.local/share/claude/versions/$CLAUDE_VERSION" \
+ && curl -fsSL "https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/$platform/claude" -o "$bin" \
+ && chmod 0755 "$bin" \
+ && ln -sfn "$bin" "$HOME/.local/bin/claude" \
+ && claude --version | grep -qx "$CLAUDE_VERSION (Claude Code)"
+
 # Config goes after the installs on purpose: editing a script must not
 # invalidate the layers above.
 #
@@ -34,10 +50,8 @@ COPY --chmod=0644 scripts/ /opt/sbx/
 USER agent
 RUN cat /opt/sbx/bashrc-extra.sh >> /home/agent/.bashrc
 
-# The base image pins whatever Claude Code was current when it was published;
-# this pulls the current release at build time. The ARG exists only to bust
-# the cache: build-template.sh passes a fresh value every run, so the layer is
-# never served from cache — without it the update would run once and stick.
-# It is the last step because everything after a busted layer is rebuilt too.
-ARG CLAUDE_UPDATE_STAMP=0
-RUN claude update
+# sbx launches the agent with ENTRYPOINT + CMD. The base image's CMD is
+# `claude --dangerously-skip-permissions`; the empty CMD is what keeps that
+# flag out, the permission mode comes from settings.json.
+ENTRYPOINT ["claude"]
+CMD []

@@ -12,8 +12,9 @@ Take the parts you like.
 
 ```
 sbx-dotfiles/
-    template/                     # image (docker build)
-        Dockerfile                # FROM docker/sandbox-templates:claude-code-docker
+    claude-custom/                # the kit (v3): descriptor + image, built by sbx
+        claude-custom.yaml        # kit descriptor: network, credentials, hooks
+        claude-custom.dockerfile  # FROM docker/sandbox-templates:claude-code-docker
         bin/                      # -> /opt/sbx/bin, which is on PATH
             uv                    # wrapper that puts each repo's venv on native fs
             claude-backup         # snapshot ~/.claude to a tarball
@@ -36,45 +37,51 @@ sbx-dotfiles/
             gitignore-global      # appended to git's global excludes (the backup archives)
             CLAUDE.md.example     # sample global CLAUDE.md
             CLAUDE.md             # your personal CLAUDE.md (gitignored)
-    kit/spec.yaml                 # standalone sandbox kit: image above + init-config.py
-    build-template.sh             # docker build -> save -> sbx template load
 ```
 
 ## Build and run
 
+Needs sbx v0.45+ and Docker Buildx on the host.
+
 ```bash
-./build-template.sh              # build the image and load it into sbx's template store
-sbx run ./kit --name <sandbox>   # first run: creates the sandbox from the kit
-sbx run --name <sandbox>         # later: re-attach, no kit needed
+sbx run ./claude-custom --name <sandbox>   # first run: builds the kit, creates the sandbox
+sbx run --name <sandbox>                   # later: re-attach, no kit needed
 ```
 
-Every build runs `claude update`, so the image carries the Claude Code release
-current at build time rather than the one the base image was published with.
-Rebuild to refresh it.
+`claude-custom/` is a [v3 kit](https://docs.docker.com/ai/sandboxes/customize/):
+`claude-custom.yaml` declares what the sandbox gets (network, credentials,
+setup hooks), `claude-custom.dockerfile` builds its image, and sbx builds both
+into one image on `sbx run`, caching by the directory's contents and the kit
+args. Its directory name is the kit's identity, so keep it.
 
-`kit/spec.yaml` is a *sandbox* kit: it defines the agent itself, pointing
-`sandbox.image` at the template the build script loads, so it takes the place
-of the agent name (`sbx run ./kit`, not `sbx run claude --kit ./kit` — a
-sandbox kit cannot be combined with `--template`). It is captured when the
-sandbox is created; an edited kit needs a new sandbox, since `sbx kit add` only
-appends mixins.
+It is a *workload* kit: it defines the agent itself and takes the place of the
+agent name (`sbx run ./claude-custom`, not `sbx run claude --kit …`). It is
+captured when the sandbox is created; an edited kit needs a new sandbox.
 
-It deliberately does not `extends` sbx's built-in `claude` kit (see
-[Permission mode](#permission-mode)), so what that kit would have provided is
-declared here verbatim from its spec: the Anthropic network allows and
-credential block, `IS_SANDBOX`, and the MCP gateway registration (its
-`~/.claude/*` volumes are left out — they only outlive `sbx kit add` and
-`--model`, and `claude-backup` covers state). Those blocks are the one place
-this repo has to track sbx releases by hand — the built-in spec is embedded in
-`sbx.exe` as plain text (`grep -a 'kind: sandbox' sbx.exe`), so diffing it is
-cheap.
+The Claude Code release is pinned by the `version` arg in `claude-custom.yaml`;
+the build fails if the installed binary does not report it. Bump the default to
+update. Inside the sandbox claude still updates itself as usual.
+
+To check the kit without sbx (the frontend validates the descriptor before it
+builds anything):
+
+```bash
+cd claude-custom && docker buildx build . -f claude-custom.yaml --output type=cacheonly
+```
+
+The kit is its own workload rather than sbx's built-in `claude` kit (see
+[Permission mode](#permission-mode)), so what that kit provides is copied
+here from its spec: the Anthropic network allows, the credential block and the
+MCP gateway registration. Those blocks are the one place this repo has to track
+sbx releases by hand; Docker's `sandbox-kit-spec` repository carries the
+built-in kit's v3 descriptor as `examples/claude/claude.yaml`.
 
 ### MCP gateway, per sandbox
 
 That registration is behind a kit argument, chosen when the sandbox is created:
 
 ```bash
-sbx run ./kit --name <sandbox> --kit-arg mcp=on   # default is mcp=off
+sbx run ./claude-custom --name <sandbox> --kit-arg mcp=on   # default is mcp=off
 ```
 
 By default `claude mcp add` is skipped, so the agent starts with no MCP server
@@ -105,7 +112,7 @@ Nothing for that is shipped here. If you want sounds, grab a release of
 Linux) and set it up yourself: put your `.wav` files in its `sounds/` folder,
 start it, and arrange for it to run at logon however you prefer.
 
-The port is opened by the kit (`permissions.network.allow`), so no
+The port is opened by the kit (its `network-policy` capability), so no
 `sbx policy allow` is needed — for sandboxes created from the kit; an existing
 one needs the rule added by hand.
 
@@ -123,8 +130,8 @@ itself (network policy, the bind-mount's quirks, git state, `uv`); personal
 rules go in your copy. Copy the samples and edit them to taste:
 
 ```bash
-cp template/scripts/CLAUDE.md.example            template/scripts/CLAUDE.md
-cp template/scripts/claude-settings.json.example template/scripts/claude-settings.json
+cp claude-custom/scripts/CLAUDE.md.example            claude-custom/scripts/CLAUDE.md
+cp claude-custom/scripts/claude-settings.json.example claude-custom/scripts/claude-settings.json
 ```
 
 `init-config.py` lays `CLAUDE.md` out to `~/.claude/CLAUDE.md` and deep-merges
@@ -171,7 +178,7 @@ The archive is for state — sessions, memory, `.credentials.json`. Config that
 status line, the init marker) stays out of it, and `claude-restore` skips those
 paths even when an older archive carries them; otherwise a restore would put a
 previous sandbox's config over the one this image just laid out. Config
-changes belong in `template/scripts/`, not in a backup.
+changes belong in `claude-custom/scripts/`, not in a backup.
 
 ## Backing up Docker state
 
@@ -236,21 +243,18 @@ free-mem
 ## Permission mode
 
 sbx's built-in `claude` kit launches `claude --dangerously-skip-permissions`
-(its `sandbox.entrypoint`) and, during create, seeds `~/.claude/settings.json`
-with `"defaultMode": "bypassPermissions"` plus the two consent keys so nothing
-prompts. Both are in the kit spec embedded in `sbx.exe`, and both are
-inherited by any kit that `extends` it: inheritance is additive, a child
-`sandbox.entrypoint` is ignored, `sandbox.command: []` reads as unset, and
-there is no field to drop a parent's install command (all verified). The image
-cannot help either — sbx never runs its `ENTRYPOINT`/`CMD` and regenerates the
-launch script over anything baked in.
+and, during create, seeds `~/.claude/settings.json` with
+`"defaultMode": "bypassPermissions"` plus the consent keys so nothing prompts.
+A mixin can only add to a workload, never take its launch command or hooks
+away, so this kit is a workload of its own.
 
-So `kit/spec.yaml` is standalone: `entrypoint: [claude]`, no seed. The mode is
-whatever `permissions.defaultMode` in `claude-settings.json` says, laid out by
-`init-config.py` as an install command — install commands finish during
-create, before the CLI launches the first session (`setup.startup` cannot do
-this: it is fired from a detached dispatcher that lands ~1.5 s after the agent
-has started). `/var/log/sbx-kit-startup.log` saying `marker present, leaving
+sbx launches the agent from the image's `ENTRYPOINT` + `CMD`. The base image's
+`CMD` is `claude --dangerously-skip-permissions`, so the dockerfile sets
+`ENTRYPOINT ["claude"]` and an empty `CMD`. The mode is then whatever
+`permissions.defaultMode` in `claude-settings.json` says, laid out by
+`init-config.py` as an install hook — install hooks finish during create,
+before the first session starts (startup hooks run alongside the agent, too
+late for this). `/var/log/sbx-kit-startup.log` saying `marker present, leaving
 config untouched` means the install pass did the work.
 
 Note that the permission *mode* is resolved once at session start, while `deny`
@@ -306,7 +310,7 @@ layer; `uv sync` rebuilds them.
   guidance, ~7k tokens in every session's context for little gain — and
   `init-config.py` deletes it. That directory is not mounted from the host, so
   nothing but sbx can put a file there. It is also why the kit declares no
-  `agentInstructions`: sbx would append them to the same file.
+  `agent-context`: sbx would write it to the same file.
 - `init-config.py` also sets `hasSeenAutoDefaultNudge` in `~/.claude.json`, which
   suppresses the "Make auto mode your default permission mode?" dialog while
   leaving auto mode itself available. It runs ahead of the marker check, because
@@ -323,6 +327,9 @@ layer; `uv sync` rebuilds them.
   (`CLAUDE_CODE_RESUME_TOKEN_THRESHOLD`), so raising either threshold is enough.
 - Env vars are set via `ENV` in the Dockerfile so Claude's non-interactive Bash
   tool sees them too.
-- Kit `startup` commands run on **every** sandbox start, not only at creation
-  (verified). The kit itself, however, is captured at creation: editing
-  `kit/spec.yaml` does not reach an existing sandbox until `sbx kit add`.
+- Kit `startup` hooks run on **every** sandbox start, not only at creation. The
+  kit itself, however, is captured at creation: editing `claude-custom/` does
+  not reach an existing sandbox.
+- A kit hook sees only the environment variables listed in its `env:` (plus
+  `PATH`, `HOME` and a few other baseline names). A variable a hook reads but
+  does not list is silently absent.

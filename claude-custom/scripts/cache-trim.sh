@@ -8,7 +8,8 @@
 # swappiness=0 keeps anonymous memory out of it. Compaction afterwards turns the
 # freed pages into the 2 MiB blocks the balloon's free page reporting returns.
 #
-# Runs as root, started by kit/spec.yaml; the flock makes a second start a no-op.
+# Runs as root, started by the kit's startup hook; the flock makes a second start
+# a no-op.
 #
 #   CACHE_TRIM_KEEP_MIB   cache left alone, default 1024
 #   CACHE_TRIM_STEP_MIB   most reclaimed per round, default 512

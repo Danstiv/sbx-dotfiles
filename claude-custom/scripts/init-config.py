@@ -46,8 +46,8 @@ def install_claude_md(dst):
 
 
 def get_workdir():
-    # Install commands see WORKSPACE_DIR; the startup dispatcher does not, but
-    # by then setup.files has written ~/.sbx-workdir.
+    # Kit hooks get WORKSPACE_DIR through their `env:` list; the file the kit
+    # writes covers a run by hand from a shell.
     workdir = os.environ.get("WORKSPACE_DIR")
     if not workdir and WORKDIR_FILE.exists():
         workdir = WORKDIR_FILE.read_text(encoding="utf-8").strip()

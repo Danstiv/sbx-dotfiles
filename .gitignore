@@ -172,5 +172,5 @@ cython_debug/
 
 # Other project ignores
 .claude
-template/scripts/CLAUDE.md
-template/scripts/claude-settings.json
+claude-custom/scripts/CLAUDE.md
+claude-custom/scripts/claude-settings.json
