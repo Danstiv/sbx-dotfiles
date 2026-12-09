@@ -250,7 +250,8 @@ away, so this kit is a workload of its own.
 
 sbx launches the agent from the image's `ENTRYPOINT` + `CMD`. The base image's
 `CMD` is `claude --dangerously-skip-permissions`, so the dockerfile sets
-`ENTRYPOINT ["claude"]` and an empty `CMD`. The mode is then whatever
+`ENTRYPOINT ["env", "-u", "TZ", "claude"]` (see [Time zone](#time-zone)) and
+an empty `CMD`. The mode is then whatever
 `permissions.defaultMode` in `claude-settings.json` says, laid out by
 `init-config.py` as an install hook — install hooks finish during create,
 before the first session starts (startup hooks run alongside the agent, too
@@ -260,6 +261,15 @@ config untouched` means the install pass did the work.
 Note that the permission *mode* is resolved once at session start, while `deny`
 rules and hooks are re-read from `settings.json` as it changes — so a session
 can be in the wrong mode and still enforce `Read(**/.env)`.
+
+## Time zone
+
+Sandboxes run in UTC, whatever the host's zone. sbx passes the host's `TZ` into
+the sandbox as runtime environment, which outranks the image's `ENV`, so the
+variable is removed where processes start instead: the entrypoint launches
+claude through `env -u TZ` (the agent and everything it spawns), and
+`bashrc-extra.sh` unsets it in interactive shells. With `TZ` gone, the image's
+`/etc/localtime` (UTC) applies.
 
 ## Python venvs
 

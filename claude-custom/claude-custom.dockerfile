@@ -53,5 +53,9 @@ RUN cat /opt/sbx/bashrc-extra.sh >> /home/agent/.bashrc
 # sbx launches the agent with ENTRYPOINT + CMD. The base image's CMD is
 # `claude --dangerously-skip-permissions`; the empty CMD is what keeps that
 # flag out, the permission mode comes from settings.json.
-ENTRYPOINT ["claude"]
+#
+# sbx passes the host's TZ in as runtime env, which outranks any ENV here;
+# dropping it at launch leaves the agent and everything it spawns on the
+# image's UTC /etc/localtime.
+ENTRYPOINT ["env", "-u", "TZ", "claude"]
 CMD []
