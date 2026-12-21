@@ -74,7 +74,7 @@ class Policy:
     # Hosts to gate. Traffic to anything else is not touched.
     hosts: tuple[str, ...] = ()
 
-    # Sandbox names accepted in the X-Sbx-Sandbox header. Also a whitelist: a
+    # Sandbox names accepted in the X-SBX-Sandbox-Name header. Also a whitelist: a
     # name that is not listed is not recognised, and the call is refused.
     sandboxes: tuple[str, ...] = ()
 

@@ -53,33 +53,31 @@ somebody else's well-tested problem.
 
 ## How a sandbox is identified
 
-Nothing sbx sends of its own says which sandbox a call came from: one daemon
-serves them all, and the session id is not carried upstream. So the identity is
-registered as a custom header:
+One daemon serves every sandbox, so a server is registered with sbx's identity
+headers:
 
 ```
-sbx mcp add linear-project1 --url https://mcp.linear.app/mcp --header 'X-Sbx-Sandbox: project1'
+sbx mcp add linear --url https://mcp.linear.app/mcp --sandbox-identity-headers
 ```
 
-sbx passes that header through verbatim and never looks at it. The daemon reads
-`project1` out of it and takes the header off before forwarding — it is a
-marker for the gate, not something the server should see. Decisions are then
-stored per sandbox, not globally.
+Each sandbox's MCP gateway then sends `X-SBX-Sandbox-ID` and
+`X-SBX-Sandbox-Name` with every request. The daemon reads the sandbox name out
+of `X-SBX-Sandbox-Name` and takes that header off before forwarding — it is a
+marker for the gate, not something the server should see; `X-SBX-Sandbox-ID`
+goes upstream as is. Decisions are then stored per sandbox, not globally.
 
 Registering a server does not yet hand it to anybody. That is a second move,
 and there are two ways to make it depending on whether the sandbox exists:
 
 ```
-sbx mcp load linear-project1 --sandbox project1                       # into an existing one
-sbx run --name project1 --static-mcp linear-project1,github-project1  # at creation
+sbx mcp load linear --sandbox project1                     # into an existing one
+sbx run --name project1 --static-mcp linear,github         # at creation
 ```
 
 `--static-mcp` takes registered server names, comma-separated.
 
-Naming the sandbox after its marker is a convention, not a requirement: the
-daemon never learns the real name — nothing in the request carries it — so the
-marker is simply what the prompt and `decisions.json` will call this sandbox.
-What *is* enforced is that it appears in `policy.json`. An unrecognised value,
+The sandbox name is what the prompt and `decisions.json` call this sandbox,
+and it has to appear in `policy.json`. An unrecognised value,
 or none at all, leaves the call unattributable: the `tools/call` is refused and
 the rest of the session is forwarded untouched, so the agent is told at the
 point it tries to act rather than by a session that never opens.
@@ -124,10 +122,10 @@ It does mean the proxy sees *all* of sandboxd's traffic, not just MCP. Only the
 hosts in `policy.json` have their TLS terminated; everything else is tunnelled
 through untouched, which is both cheaper and none of the gate's business.
 
-**3. Register servers with a sandbox marker** and hand them over by either of
-the two routes above. Never dynamic mode — there the agent gets `mcp-find` and
-`mcp-add` and can attach servers of its own, with no marker and no decisions
-recorded, which defeats all of this.
+**3. Register servers with `--sandbox-identity-headers`** and hand them over
+by either of the two routes above. Never dynamic mode — there the agent gets
+`mcp-find` and `mcp-add` and can attach servers of its own, with no marker and
+no decisions recorded, which defeats all of this.
 
 **4. Copy the examples:**
 

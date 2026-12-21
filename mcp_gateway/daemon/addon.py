@@ -42,7 +42,7 @@ REFUSAL = {
 }
 
 
-SANDBOX_HEADER = "X-Sbx-Sandbox"
+SANDBOX_HEADER = "X-Sbx-Sandbox-Name"
 
 
 def take_sandbox(request: http.Request, sandboxes: tuple[str, ...]) -> str | None:
