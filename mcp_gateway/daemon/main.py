@@ -1,28 +1,30 @@
 import argparse
 import asyncio
 import logging
-import re
 import sys
 from pathlib import Path
 
-from mitmproxy import options
-from mitmproxy.tools.dump import DumpMaster
-
 from . import detach
-from .addon import GateAddon
 from .config import (
+    AuditLog,
+    AuthMode,
     Config,
     ConfigError,
     DecisionStore,
-    Policy,
     PolicyFile,
+    SandboxTokens,
     read_secret,
-    read_tokens,
     read_upstream_proxy_auth,
+    read_upstream_tokens,
 )
 from .control import ControlServer
+from .server import build_gateway
+from .upstream import HttpClients, login
 
 logger = logging.getLogger(__name__)
+
+# Loggers shown at INFO without -v; everything else only from WARNING up.
+OWN_LOGGERS = ("daemon", "protocol")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,137 +35,145 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(__file__).resolve().parent.parent / "data" / "config.json",
         help="path to config.json (state files live beside it)",
     )
-    parser.add_argument("-v", "--verbose", action="store_true")
-    # One process per config, so the three background verbs are modes of the
-    # same command rather than subcommands: plain `-m daemon` stays the
-    # foreground run it has always been.
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "-d", "--detach", action="store_true", help="start in the background and return"
-    )
-    mode.add_argument("--stop", action="store_true", help="stop the background daemon")
-    mode.add_argument("--status", action="store_true", help="say whether it is running")
+    parser.add_argument("-v", "--verbose", action="store_true", help="debug logs from every library")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    commands.add_parser("run", help="run in the foreground (the default)")
+    commands.add_parser("start", help="start in the background and return")
+    commands.add_parser("stop", help="stop the background daemon")
+    commands.add_parser("status", help="say whether it is running")
+    issue = commands.add_parser("issue", help="mint a bearer token for a sandbox and print it")
+    issue.add_argument("sandbox")
+    log_in = commands.add_parser("login", help="log in to an OAuth server in the browser")
+    log_in.add_argument("server")
     return parser
 
 
-async def watch_policy(policy: PolicyFile, interval: float = 2.0) -> None:
-    """Notice policy edits even while no traffic is arriving.
+def is_not_shutdown_cancel(record: logging.LogRecord) -> bool:
+    """False for uvicorn's traceback of a request cancelled at shutdown.
 
-    Traffic alone does for the gate, which reads the policy per call. It does
-    not do for allow_hosts, which mitmproxy consults when a connection opens,
-    before any of this sees it: a newly added host would not be intercepted,
-    so no flow would reach the addon, so nothing would prompt the re-read that
-    would have allowed it. That circle only breaks from outside.
+    A client keeps a stream open to the gateway, so every stop outlasts
+    uvicorn's grace period and it cancels the stream, logging each one as an
+    ERROR with a full traceback. Its one-line "Cancel N running task(s)" stays.
     """
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            policy.load()
-        except Exception:  # never let a bad edit stop the watch
-            logger.exception("while re-reading the policy")
+    return not (record.exc_info and isinstance(record.exc_info[1], asyncio.CancelledError))
 
 
-def allow_hosts(hosts: tuple[str, ...]) -> list[str]:
-    """mitmproxy patterns for the only hosts worth terminating TLS on.
-    Everything else is tunnelled through untouched.
-    """
-    return [rf"^{re.escape(host)}:\d+$" for host in hosts]
+def configure_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if not verbose:
+        for name in OWN_LOGGERS:
+            logging.getLogger(name).setLevel(logging.INFO)
+    logging.getLogger("uvicorn.error").addFilter(is_not_shutdown_cancel)
+
+
+def build_upstream_clients(config: Config) -> HttpClients:
+    auth = None
+    if config.upstream_proxy is not None:
+        auth = read_upstream_proxy_auth(config.upstream_proxy_auth_path)
+    return HttpClients(config, auth)
 
 
 async def run(config: Config, secret: str) -> None:
-    store = DecisionStore(config.decisions_path, config.audit_path)
-
-    opts = options.Options(
-        listen_host=config.proxy_host,
-        listen_port=config.proxy_port,
-        # Upstream certificates are verified normally. A gate that accepted any
-        # certificate on the way out would be the weakest link in the chain it
-        # exists to protect.
-        ssl_insecure=False,
+    policy_file = PolicyFile(config.policy_path, frozenset(config.servers))
+    policy_file.read()  # fail here, at startup, rather than on the first call
+    control = ControlServer(
+        config,
+        policy_file=policy_file,
+        store=DecisionStore(config.decisions_path),
+        audit=AuditLog(config.audit_path),
+        secret=secret,
     )
-    if config.mitmproxy_config_dir is not None:
-        opts.update(confdir=str(config.mitmproxy_config_dir))
-    if config.upstream_ca is not None:
-        opts.update(ssl_verify_upstream_trusted_ca=str(config.upstream_ca))
-    upstream_proxy_auth = None
-    if config.upstream_proxy is not None:
-        opts.update(mode=[f"upstream:{config.upstream_proxy}"])
-        upstream_proxy_auth = read_upstream_proxy_auth(config.upstream_proxy_auth_path)
-
-    def on_policy_reload(policy: Policy) -> None:
-        """Keep what mitmproxy intercepts in step with what the gate gates."""
-        opts.update(allow_hosts=allow_hosts(policy.hosts))
-        logger.info(
-            f"gating {', '.join(policy.hosts)} for sandboxes {', '.join(policy.sandboxes)}"
-        )
-
-    policy = PolicyFile(config.policy_path, on_reload=on_policy_reload)
-    policy.load()  # fail here, at startup, rather than on the first call
-    tokens = read_tokens(config.tokens_path)
-    if tokens:
-        logger.info(f"attaching a token to {', '.join(sorted(tokens))}")
-    control = ControlServer(config, store, policy, secret)
-    # with_dumper off: the control socket is the interface, and a flow dump on
-    # the same console would scroll the prompts away.
-    #
-    # with_termlog off as well, because mitmproxy reports twice over: its
-    # TermLog addon prints in its own format *and* the same records go through
-    # the stdlib logging that basicConfig below already handles. Leaving only
-    # ours keeps one line per event, in one format.
-    master = DumpMaster(
-        opts,
-        loop=asyncio.get_running_loop(),
-        with_termlog=False,
-        with_dumper=False,
+    gateway = build_gateway(
+        config=config,
+        policy_file=policy_file,
+        sandbox_tokens=SandboxTokens(config.sandbox_tokens_path),
+        gate=control.gate,
+        publish=control.publish,
+        clients=build_upstream_clients(config),
+        upstream_tokens=read_upstream_tokens(config.upstream_tokens_path, config.servers),
     )
-    # upstream_auth belongs to an addon, so the option exists only from here on.
-    if upstream_proxy_auth is not None:
-        opts.update(upstream_auth=upstream_proxy_auth)
-    master.addons.add(GateAddon(policy, control.gate, control.publish, tokens))
 
-    logger.info(f"proxy on {config.proxy_host}:{config.proxy_port}")
+    for server in config.servers.values():
+        logger.info(f"{server.name}: {server.url} (auth: {server.auth})")
     if config.upstream_proxy is not None:
         logger.info(f"going out through {config.upstream_proxy}")
-    await asyncio.gather(master.run(), control.serve_forever(), watch_policy(policy))
+    async with control.listen():
+        with detach.claim_pidfile(config):
+            logger.info(f"MCP on http://{config.listen.host}:{config.listen.port}/mcp")
+            await gateway.run_http_async(
+                show_banner=False,
+                host=config.listen.host,
+                port=config.listen.port,
+                path="/mcp",
+                # Our basicConfig handles the records; uvicorn's own config
+                # would print them a second time in its format.
+                uvicorn_config={"log_config": None},
+            )
+
+
+def run_foreground(config: Config) -> int:
+    secret = read_secret(config.secret_path)
+    logger.info(f"control secret in {config.secret_path}")
+    try:
+        asyncio.run(run(config, secret))
+    except KeyboardInterrupt:
+        pass
+    except OSError as exc:  # a port already taken, most likely by another copy
+        print(f"mcp-gateway: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_login(config: Config, name: str) -> int:
+    server = config.servers.get(name)
+    if server is None:
+        print(f"mcp-gateway: no server {name!r} in config.json", file=sys.stderr)
+        return 2
+    if server.auth != AuthMode.OAUTH:
+        print(f'mcp-gateway: {name} uses auth "{server.auth}", not oauth', file=sys.stderr)
+        return 2
+    count = asyncio.run(login(server, config, build_upstream_clients(config)))
+    print(f"mcp-gateway: logged in to {name} ({count} tools)")
+    return 0
+
+
+def run_issue(config: Config, sandbox: str) -> int:
+    try:
+        listed = sandbox in PolicyFile(config.policy_path, frozenset(config.servers)).read().sandboxes
+    except ConfigError:
+        listed = False
+    # Printed, never logged: it goes into `sbx run --kit-arg` and nowhere else.
+    print(SandboxTokens(config.sandbox_tokens_path).issue(sandbox))
+    if not listed:
+        print(f"mcp-gateway: {sandbox} is not in policy.json yet; add it there", file=sys.stderr)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    if not args.verbose:
-        for chatty in ("mitmproxy", "websockets"):
-            logging.getLogger(chatty).setLevel(logging.WARNING)
+    configure_logging(args.verbose)
     try:
         config = Config.load(args.config)
+        match args.command:
+            case "start":
+                child_argv = ["--config", str(args.config.resolve())]
+                if args.verbose:
+                    child_argv.append("--verbose")
+                return detach.start(config, child_argv)
+            case "stop":
+                return detach.stop(config)
+            case "status":
+                return detach.show_status(config)
+            case "issue":
+                return run_issue(config, args.sandbox)
+            case "login":
+                return run_login(config, args.server)
+            case _:
+                return run_foreground(config)
     except ConfigError as exc:
         print(f"mcp-gateway: {exc}", file=sys.stderr)
         return 2
-
-    # Before read_secret: asking whether the daemon runs should not create the
-    # credential it would have run with.
-    if args.stop:
-        return detach.stop(config)
-    if args.status:
-        return detach.status(config)
-    if args.detach:
-        child_argv = ["--config", str(args.config.resolve())]
-        if args.verbose:
-            child_argv.append("--verbose")
-        return detach.start(config, child_argv)
-
-    secret = read_secret(config.secret_path)
-    logger.info(f"control secret in {config.secret_path}")
-    # Written here rather than by the launcher, so the file names whoever is
-    # actually bound to the port — a daemon started in the foreground can be
-    # stopped with --stop too, and a start that lost a race for the port never
-    # leaves its pid behind as the one to kill.
-    with detach.claim_pidfile(config):
-        try:
-            asyncio.run(run(config, secret))
-        except KeyboardInterrupt:
-            pass
-    return 0

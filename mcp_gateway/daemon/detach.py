@@ -1,4 +1,4 @@
-"""Running the gate in the background: `-d`, `--stop`, `--status`.
+"""Running the gate in the background: `start`, `stop`, `status`.
 
 Windows cannot fork, so this is not the POSIX double-fork that sheds the
 current process. It starts a *second* one — no console window, output appended
@@ -22,8 +22,7 @@ from pathlib import Path
 
 from .config import Config
 
-# Generous: a cold Python start on Windows plus mitmproxy issuing its CA on the
-# very first run. Overshooting costs nothing — the wait ends as soon as the
+# Generous: a cold Python start on Windows. Overshooting costs nothing — the wait ends as soon as the
 # port answers, and the only thing the timeout decides is when to give up.
 STARTUP_TIMEOUT = 30.0
 STOP_TIMEOUT = 10.0
@@ -35,6 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @contextmanager
 def claim_pidfile(config: Config) -> Iterator[None]:
+    """Name this process in the pidfile for as long as the block runs.
+
+    Enter it only once the control port is bound: a second copy that fails to
+    bind must not overwrite the pid of the one that is running.
+    """
     config.pid_path.write_text(f"{os.getpid()}\n", "utf-8")
     try:
         yield
@@ -43,22 +47,20 @@ def claim_pidfile(config: Config) -> Iterator[None]:
             config.pid_path.unlink(missing_ok=True)
 
 
-def _address(config: Config) -> str:
-    return f"{config.control_host}:{config.control_port}"
+def _format_address(config: Config) -> str:
+    return f"{config.control.host}:{config.control.port}"
 
 
-def _answering(config: Config, timeout: float = 0.3) -> bool:
+def _is_answering(config: Config, timeout: float = 0.3) -> bool:
     """Is anything accepting connections on the control port?"""
     try:
-        with socket.create_connection(
-            (config.control_host, config.control_port), timeout
-        ):
+        with socket.create_connection((config.control.host, config.control.port), timeout):
             return True
     except OSError:
         return False
 
 
-def _wait(until: Callable[[], bool], timeout: float) -> bool:
+def _wait_until(until: Callable[[], bool], timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if until():
@@ -74,7 +76,7 @@ def _read_pid(config: Config) -> int | None:
         return None
 
 
-def _tail(path: Path, lines: int = 12) -> str:
+def _read_log_tail(path: Path, lines: int = 12) -> str:
     try:
         text = path.read_text("utf-8", errors="replace")
     except OSError:
@@ -82,7 +84,7 @@ def _tail(path: Path, lines: int = 12) -> str:
     return "".join(f"  {line}" for line in text.splitlines(keepends=True)[-lines:])
 
 
-def _detached() -> dict[str, object]:
+def _build_detach_options() -> dict[str, object]:
     """Popen flags for a child that outlives this process."""
     if sys.platform == "win32":
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -90,14 +92,19 @@ def _detached() -> dict[str, object]:
 
 
 def _disown(child: subprocess.Popen) -> None:
-    """Stop Popen from treating a deliberately orphaned child as a leak."""
+    """Keep Popen.__del__ from warning "subprocess is still running".
+
+    Popen has no public way to say "not waiting on purpose", so this marks the
+    child as finished. Nothing is left to reap: this process exits right after,
+    and the child is re-parented.
+    """
     child.returncode = 0
 
 
 def start(config: Config, argv: list[str]) -> int:
     """Start the daemon in the background and wait for it to answer."""
-    if _answering(config):
-        print(f"mcp-gateway: already running on {_address(config)}")
+    if _is_answering(config):
+        print(f"mcp-gateway: already running on {_format_address(config)}")
         return 0
 
     command = [sys.executable, "-m", "daemon", *argv]
@@ -111,16 +118,15 @@ def start(config: Config, argv: list[str]) -> int:
             stdout=log,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            **_detached(),
+            **_build_detach_options(),
         )
 
-    # The pidfile is the child's to write; it does so before it binds anything,
-    # so it is there by the time the port answers.
+    # The pidfile is the child's to write, right after it binds the port.
     deadline = time.monotonic() + STARTUP_TIMEOUT
     while time.monotonic() < deadline:
-        if _answering(config):
+        if _is_answering(config):
             _disown(child)
-            print(f"mcp-gateway: running on {_address(config)} (pid {child.pid})")
+            print(f"mcp-gateway: running on {_format_address(config)} (pid {child.pid})")
             print(f"mcp-gateway: logging to {config.log_path}")
             return 0
         if child.poll() is not None:
@@ -131,15 +137,15 @@ def start(config: Config, argv: list[str]) -> int:
                 f"the last of {config.log_path}:",
                 file=sys.stderr,
             )
-            print(_tail(config.log_path), end="", file=sys.stderr)
+            print(_read_log_tail(config.log_path), end="", file=sys.stderr)
             return 1
         time.sleep(0.1)
 
     # Alive but silent. Left running rather than killed: it may yet come up,
-    # and --stop is one command away either way.
+    # and `stop` is one command away either way.
     _disown(child)
     print(
-        f"mcp-gateway: pid {child.pid} started but {_address(config)} did not "
+        f"mcp-gateway: pid {child.pid} started but {_format_address(config)} did not "
         f"answer within {STARTUP_TIMEOUT:.0f}s — see {config.log_path}",
         file=sys.stderr,
     )
@@ -148,13 +154,13 @@ def start(config: Config, argv: list[str]) -> int:
 
 def stop(config: Config) -> int:
     pid = _read_pid(config)
-    if not _answering(config):
+    if not _is_answering(config):
         config.pid_path.unlink(missing_ok=True)
         print("mcp-gateway: not running")
         return 0
     if pid is None:
         print(
-            f"mcp-gateway: something answers on {_address(config)} but "
+            f"mcp-gateway: something answers on {_format_address(config)} but "
             f"{config.pid_path} names nobody — stop it by hand",
             file=sys.stderr,
         )
@@ -169,9 +175,9 @@ def stop(config: Config) -> int:
     except OSError as exc:
         print(f"mcp-gateway: cannot signal pid {pid}: {exc}", file=sys.stderr)
         return 1
-    if not _wait(lambda: not _answering(config), STOP_TIMEOUT):
+    if not _wait_until(lambda: not _is_answering(config), STOP_TIMEOUT):
         print(
-            f"mcp-gateway: signalled pid {pid} but {_address(config)} is still "
+            f"mcp-gateway: signalled pid {pid} but {_format_address(config)} is still "
             "answering",
             file=sys.stderr,
         )
@@ -181,14 +187,14 @@ def stop(config: Config) -> int:
     return 0
 
 
-def status(config: Config) -> int:
+def show_status(config: Config) -> int:
     pid = _read_pid(config)
-    if _answering(config):
+    if _is_answering(config):
         whose = f" (pid {pid})" if pid is not None else ""
-        print(f"mcp-gateway: running on {_address(config)}{whose}")
+        print(f"mcp-gateway: running on {_format_address(config)}{whose}")
         return 0
-    print(f"mcp-gateway: not running (nothing on {_address(config)})")
+    print(f"mcp-gateway: not running (nothing on {_format_address(config)})")
     if pid is not None:
         print(f"mcp-gateway: {config.pid_path.name} still names pid {pid}; the last of the log:")
-        print(_tail(config.log_path), end="")
+        print(_read_log_tail(config.log_path), end="")
     return 1

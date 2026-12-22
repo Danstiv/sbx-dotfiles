@@ -7,18 +7,20 @@ pending call lives in this module — dropping a connection here has no effect o
 what the gate is holding.
 """
 
-import asyncio
 import hmac
 import http
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-import protocol
 import websockets
 from websockets.asyncio.server import ServerConnection, broadcast, serve
 
-from .config import Config, DecisionStore, PolicyFile
+import protocol
+
+from .config import AuditLog, Config, DecisionStore, PolicyFile
 from .gate import Gate
 
 logger = logging.getLogger(__name__)
@@ -28,22 +30,23 @@ class ControlServer:
     def __init__(
         self,
         config: Config,
+        policy_file: PolicyFile,
         store: DecisionStore,
-        policy: PolicyFile,
+        audit: AuditLog,
         secret: str,
     ) -> None:
         self._config = config
         self._store = store
         self._secret = secret
         self._clients: set[ServerConnection] = set()
-        self.gate = Gate(policy, store, self.publish)
+        self.gate = Gate(policy_file, store, audit, self.publish)
 
     def publish(self, message: dict[str, Any]) -> None:
         """Fan a message out to every attached client.
 
         Synchronous and non-blocking by design: the gate calls this from the
         middle of holding a request, and a slow console must never be able to
-        stall the proxy.
+        stall the gateway.
         """
         if self._clients:
             broadcast(self._clients, json.dumps(message, ensure_ascii=False))
@@ -66,7 +69,7 @@ class ControlServer:
         self._clients.add(ws)
         logger.info(f"client attached ({len(self._clients)} now)")
         try:
-            await self._send(ws, protocol.hello(self.gate.snapshot()))
+            await self._send(ws, protocol.hello(self.gate.list_pending()))
             async for raw in ws:
                 await self._dispatch(ws, raw)
         except websockets.ConnectionClosed:
@@ -88,13 +91,13 @@ class ControlServer:
         if kind == protocol.Message.DECIDE:
             await self._decide(ws, message)
         elif kind == protocol.Message.LIST_DECISIONS:
-            await self._send(ws, protocol.decisions_list(self._store.entries()))
+            await self._send(ws, protocol.decisions_list(self._store.list_entries()))
         elif kind == protocol.Message.FORGET:
             removed = self._store.forget(
-                message.get("sandbox", ""), message.get("host", ""), message.get("tool")
+                message.get("sandbox", ""), message.get("server", ""), message.get("tool")
             )
             logger.info(f"forgot {removed} stored decision(s)")
-            await self._send(ws, protocol.decisions_list(self._store.entries()))
+            await self._send(ws, protocol.decisions_list(self._store.list_entries()))
         else:
             await self._send(ws, protocol.error(f"unknown message type: {kind!r}"))
 
@@ -110,15 +113,12 @@ class ControlServer:
             # Already answered, timed out, or never existed.
             await self._send(ws, protocol.error("no longer pending", request_id))
 
-    async def serve_forever(self) -> None:
+    @asynccontextmanager
+    async def listen(self) -> AsyncIterator[None]:
+        """Accept clients for as long as the block runs; the port is bound on entry."""
+        endpoint = self._config.control
         async with serve(
-            self._handle,
-            self._config.control_host,
-            self._config.control_port,
-            process_request=self._authorise,
+            self._handle, endpoint.host, endpoint.port, process_request=self._authorise
         ):
-            logger.info(
-                f"control socket on ws://{self._config.control_host}"
-                f":{self._config.control_port}"
-            )
-            await asyncio.get_running_loop().create_future()  # run until cancelled
+            logger.info(f"control socket on ws://{endpoint.host}:{endpoint.port}")
+            yield

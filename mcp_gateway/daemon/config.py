@@ -1,175 +1,125 @@
 """Everything the daemon reads and writes.
 
-The user writes two files: config.json, the ports and paths, read once; and
-policy.json, what to gate and how, re-read whenever it changes. The daemon
-writes three: decisions.json for remembered "always" answers, secret.txt for
-the control-socket token, and audit.jsonl for every call held and every
-decision taken.
+The user writes two files: config.json, the ports and upstream servers, read
+once; and policy.json, which sandbox may use which server and how calls are
+confirmed, re-read whenever it changes. The daemon writes decisions.json for
+remembered "always" answers, sandbox_tokens.json for the hashes of the tokens
+sandboxes present, secret.txt for the control-socket token, audit.jsonl for
+every call held and every decision taken, and oauth/ for upstream OAuth tokens.
 
-Config is what the process bound to at startup; policy is consulted per call,
-so it can be re-read per call. Authored and generated files stay apart so that
-writing one never rewrites the other.
+Authored and generated files stay apart so that writing one never rewrites the
+other.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import secrets
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-# A body this size is refused rather than inspected: the gate has to parse what
-# it approves, and waving through what it cannot read defeats the point.
-MAX_BODY = 1_000_000
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 logger = logging.getLogger(__name__)
+
+# No underscore: a proxied tool is named `<server>_<tool>`, and the first
+# underscore has to be where the server name ends.
+ServerName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]*$")]
 
 
 class ConfigError(Exception):
     """Raised for a config file that cannot be honoured as written."""
 
 
-def _expand(value: str) -> Path:
-    return Path(value).expanduser()
+class AuthMode(StrEnum):
+    OAUTH = "oauth"  # tokens obtained by `login` and refreshed by the daemon
+    TOKEN = "token"  # a bearer token from upstream_tokens.json
+    NONE = "none"
 
 
-def _check_proxy_url(value: Any) -> str:
-    url = urlsplit(value) if isinstance(value, str) else None
-    if url is None or url.scheme not in ("http", "https") or not url.hostname:
-        raise ConfigError(f'"upstream-proxy" must be an http(s)://host:port URL, not {value!r}')
-    if url.username is not None or url.password is not None:
-        raise ConfigError('"upstream-proxy" carries no credentials — put them in upstream-proxy-auth.txt')
+class _FileModel(BaseModel):
+    # extra="forbid": a misspelt key is an error, not a setting silently ignored.
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+def _check_http_url(value: str) -> str:
+    url = urlsplit(value)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError(f"{value!r} is not an http(s) URL")
     return value
 
 
-def _read_json_object(path: Path, remedy: str) -> dict[str, Any]:
-    try:
-        raw = json.loads(path.read_text("utf-8"))
-    except FileNotFoundError:
-        raise ConfigError(f"nothing at {path} — {remedy}") from None
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"{path} is not valid JSON: {exc}") from None
-    except OSError as exc:
-        raise ConfigError(f"cannot read {path}: {exc}") from None
-    if not isinstance(raw, dict):
-        raise ConfigError(f"{path} must contain a JSON object")
-    return raw
+class Server(_FileModel):
+    """An upstream MCP server. `name` is its key in config.json, checked there."""
 
+    name: str
+    url: str
+    auth: AuthMode = AuthMode.OAUTH
 
-def _string_list(raw: dict[str, Any], key: str) -> tuple[str, ...]:
-    value = raw.get(key) or []
-    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
-        raise ConfigError(f'"{key}" must be a list of strings')
-    return tuple(value)
-
-
-@dataclass(frozen=True)
-class Policy:
-    """What to gate and how. Re-read whenever policy.json changes."""
-
-    # Hosts to gate. Traffic to anything else is not touched.
-    hosts: tuple[str, ...] = ()
-
-    # Sandbox names accepted in the X-SBX-Sandbox-Name header. Also a whitelist: a
-    # name that is not listed is not recognised, and the call is refused.
-    sandboxes: tuple[str, ...] = ()
-
-    # Tools that are confirmed every time; "always" is never offered for them,
-    # because one name covers unbounded behaviour.
-    always_ask: tuple[str, ...] = ()
-
-    timeout: float = 300.0
-
+    @field_validator("url")
     @classmethod
-    def load(cls, path: Path) -> Policy:
-        raw = _read_json_object(path, "copy examples/policy.json")
-        policy = cls(
-            hosts=_string_list(raw, "hosts"),
-            sandboxes=_string_list(raw, "sandboxes"),
-            always_ask=_string_list(raw, "always_ask"),
-            timeout=float(raw["timeout"]) if raw.get("timeout") is not None else 300.0,
-        )
-        if not policy.hosts:
-            raise ConfigError('"hosts" is empty — the gate would inspect nothing')
-        if not policy.sandboxes:
-            raise ConfigError('"sandboxes" is empty — every call would be refused')
-        return policy
-
-    def offers_always(self, tool: str) -> bool:
-        return tool not in self.always_ask
+    def check_url(cls, value: str) -> str:
+        return _check_http_url(value)
 
 
-@dataclass
-class PolicyFile:
-    """The policy, re-read when the file changes.
-
-    A stat is cheap and a parse is not, so only a moved mtime or size triggers
-    one. An edit that will not parse keeps the last good policy: an empty one
-    would either gate nothing or refuse everything.
-    """
-
-    path: Path
-    on_reload: Callable[[Policy], None] | None = None
-    _policy: Policy | None = field(default=None, repr=False)
-    _stamp: tuple[float, int] | None = field(default=None, repr=False)
-    _complained: bool = field(default=False, repr=False)
-
-    def _current_stamp(self) -> tuple[float, int] | None:
-        try:
-            info = self.path.stat()
-        except OSError:
-            return None
-        return (info.st_mtime, info.st_size)
-
-    def load(self) -> Policy:
-        stamp = self._current_stamp()
-        if self._policy is not None and stamp == self._stamp:
-            return self._policy
-        try:
-            policy = Policy.load(self.path)
-        except ConfigError as exc:
-            if self._policy is None:
-                raise
-            if not self._complained:
-                self._complained = True
-                logger.warning(f"{self.path} is unusable ({exc}); keeping the last policy")
-            self._stamp = stamp
-            return self._policy
-        self._complained = False
-        self._stamp = stamp
-        first, self._policy = self._policy is None, policy
-        if not first:
-            logger.info(f"reloaded {self.path.name}")
-        if self.on_reload is not None:
-            self.on_reload(policy)
-        return policy
+class Endpoint(_FileModel):
+    host: str = "127.0.0.1"
+    port: int
 
 
-@dataclass(frozen=True)
-class Config:
+class Config(_FileModel):
     """The wiring. Read once, because the process binds to it at startup."""
 
     root: Path
-    proxy_host: str = "127.0.0.1"
-    proxy_port: int = 8080
-    control_host: str = "127.0.0.1"
-    control_port: int = 8765
-
-    # Unset, mitmproxy uses ~/.mitmproxy — the CA already trusted on the host.
-    mitmproxy_config_dir: Path | None = None
-
-    # Extra CA bundle for verifying gated hosts, used by the tests to trust
-    # their throwaway upstream. Verification is never off; this only adds to
-    # what the system already trusts.
-    upstream_ca: Path | None = None
-
-    # An HTTP(S) proxy that every outgoing connection goes through, gated and
-    # tunnelled alike. Its credentials, if any, are in upstream-proxy-auth.txt.
+    servers: dict[ServerName, Server] = Field(min_length=1)
+    listen: Endpoint = Endpoint(port=57920)
+    control: Endpoint = Endpoint(port=57921)
+    # Every upstream connection goes through it. Credentials, if any, are in
+    # upstream_proxy_auth.txt.
     upstream_proxy: str | None = None
+
+    @field_validator("servers", mode="before")
+    @classmethod
+    def name_servers(cls, servers: Any) -> Any:
+        """Copy each key into its entry as "name", so a Server knows its own name.
+
+        Anything that is not a dict is passed on untouched for pydantic to
+        reject with a proper message.
+        """
+        if not isinstance(servers, dict):
+            return servers
+        return {
+            name: {**entry, "name": name} if isinstance(entry, dict) else entry
+            for name, entry in servers.items()
+        }
+
+    @field_validator("upstream_proxy")
+    @classmethod
+    def check_proxy_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _check_http_url(value)
+        url = urlsplit(value)
+        if url.username is not None or url.password is not None:
+            raise ValueError("carries no credentials — put them in upstream_proxy_auth.txt")
+        return value
+
+    @classmethod
+    def load(cls, path: Path) -> Config:
+        raw = _read_json_object(path, "copy examples/config.json")
+        return _validate(cls, path, {**raw, "root": path.parent})
 
     @property
     def policy_path(self) -> Path:
@@ -188,12 +138,20 @@ class Config:
         return self.root / "audit.jsonl"
 
     @property
-    def tokens_path(self) -> Path:
-        return self.root / "tokens.json"
+    def upstream_tokens_path(self) -> Path:
+        return self.root / "upstream_tokens.json"
+
+    @property
+    def sandbox_tokens_path(self) -> Path:
+        return self.root / "sandbox_tokens.json"
+
+    @property
+    def oauth_dir(self) -> Path:
+        return self.root / "oauth"
 
     @property
     def upstream_proxy_auth_path(self) -> Path:
-        return self.root / "upstream-proxy-auth.txt"
+        return self.root / "upstream_proxy_auth.txt"
 
     @property
     def pid_path(self) -> Path:
@@ -203,53 +161,140 @@ class Config:
     def log_path(self) -> Path:
         return self.root / "daemon.log"
 
+
+class SandboxPolicy(_FileModel):
+    servers: tuple[str, ...] = ()
+
+
+class Policy(_FileModel):
+    """What to gate and how."""
+
+    # Also a whitelist: a sandbox not listed here is refused even with a valid
+    # token.
+    sandboxes: dict[str, SandboxPolicy] = Field(min_length=1)
+
+    # Tools that are confirmed every time; "always" is never offered for them,
+    # because one name covers unbounded behaviour. Upstream names, unprefixed.
+    always_ask: tuple[str, ...] = ()
+
+    timeout: float = Field(default=300.0, gt=0)
+
     @classmethod
-    def load(cls, path: Path) -> Config:
-        raw = _read_json_object(path, "copy examples/config.json")
-        proxy = raw.get("proxy") or {}
-        control = raw.get("control") or {}
+    def load(cls, path: Path, servers: frozenset[str]) -> Policy:
+        raw = _read_json_object(path, "copy examples/policy.json")
+        policy = _validate(cls, path, raw)
+        # A typo would otherwise read as "this sandbox may use nothing".
+        for name, sandbox in policy.sandboxes.items():
+            unknown = sorted(set(sandbox.servers) - servers)
+            if unknown:
+                raise ConfigError(
+                    f"{path}: sandbox {name!r} names servers config.json does not have: "
+                    f"{', '.join(unknown)}"
+                )
+        return policy
 
-        def if_set(value: Any, cast: Callable[[Any], Any]) -> Any:
-            return None if value is None else cast(value)
+    def is_always_asked(self, tool: str) -> bool:
+        return tool in self.always_ask
 
-        # Only what the file actually sets is passed on, so the field defaults
-        # above stay the single source of truth for everything it omits.
-        settings = {
-            "proxy_host": proxy.get("host"),
-            "proxy_port": if_set(proxy.get("port"), int),
-            "control_host": control.get("host"),
-            "control_port": if_set(control.get("port"), int),
-            "mitmproxy_config_dir": if_set(raw.get("mitmproxy-config-dir"), _expand),
-            "upstream_ca": if_set(raw.get("upstream-ca"), _expand),
-            "upstream_proxy": if_set(raw.get("upstream-proxy"), _check_proxy_url),
-        }
-        return cls(
-            root=path.parent,
-            **{key: value for key, value in settings.items() if value is not None},
-        )
+    def may_use(self, sandbox: str, server: str) -> bool:
+        entry = self.sandboxes.get(sandbox)
+        return entry is not None and server in entry.servers
 
 
-def read_tokens(path: Path) -> dict[str, str]:
-    """Bearer tokens to attach to gated hosts, keyed by host.
-
-    Read once, at startup, unlike the policy: a credential that changed under
-    a running daemon would be one more moment where it is on disk being read.
-    Absent, nothing is attached and the hosts authenticate themselves.
-    """
-    if not path.exists():
-        return {}
-    raw = _read_json_object(path, "see the README")
-    for host, token in raw.items():
-        if not isinstance(token, str):
-            raise ConfigError(f"{path}: the value for {host} must be a token string")
+def _read_json_object(path: Path, remedy: str) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        raise ConfigError(f"nothing at {path} — {remedy}") from None
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path} is not valid JSON: {exc}") from None
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must contain a JSON object")
     return raw
 
 
-def read_upstream_proxy_auth(path: Path) -> str | None:
-    """`user:password` for the upstream proxy, sent as Basic auth.
+def _validate[M: BaseModel](model: type[M], path: Path, raw: Any) -> M:
+    try:
+        return model.model_validate(raw)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'] if part != '[key]') or 'top level'}: "
+            f"{error['msg'].removeprefix('Value error, ')}"
+            for error in exc.errors(include_url=False)
+        )
+        raise ConfigError(f"{path}: {problems}") from None
 
-    Read once, at startup, for the same reason as the tokens. Absent, the
-    proxy is asked without credentials.
+
+def _read_file_stamp(path: Path) -> tuple[float, int] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_mtime, info.st_size)
+
+
+class PolicyFile:
+    """policy.json, re-read when it changes.
+
+    A stat is cheap and a parse is not, so only a moved mtime or size triggers
+    one. An edit that will not parse keeps the last good policy: an empty one
+    would either gate nothing or refuse everything.
+    """
+
+    def __init__(self, path: Path, servers: frozenset[str]) -> None:
+        self.path = path
+        self._servers = servers
+        self._policy: Policy | None = None
+        self._stamp: tuple[float, int] | None = None
+        self._complained = False
+
+    def read(self) -> Policy:
+        stamp = _read_file_stamp(self.path)
+        if self._policy is not None and stamp == self._stamp:
+            return self._policy
+        try:
+            policy = Policy.load(self.path, self._servers)
+        except ConfigError as exc:
+            if self._policy is None:
+                raise
+            if not self._complained:
+                self._complained = True
+                logger.warning(f"{self.path} is unusable ({exc}); keeping the last policy")
+            self._stamp = stamp
+            return self._policy
+        self._complained = False
+        self._stamp = stamp
+        if self._policy is not None:
+            logger.info(f"reloaded {self.path.name}")
+        self._policy = policy
+        return policy
+
+
+def read_upstream_tokens(path: Path, servers: dict[str, Server]) -> dict[str, str]:
+    """Bearer tokens for the servers whose auth is "token", keyed by server name.
+
+    Read once: each token is built into its server's transport at startup, so
+    a changed one takes a restart.
+    """
+    wanted = sorted(name for name, server in servers.items() if server.auth == AuthMode.TOKEN)
+    raw = _read_json_object(path, "see the README") if path.exists() else {}
+    for name, token in raw.items():
+        if name not in servers:
+            raise ConfigError(f"{path}: {name!r} is not a server in config.json")
+        if not isinstance(token, str):
+            raise ConfigError(f"{path}: the value for {name} must be a token string")
+    missing = [name for name in wanted if name not in raw]
+    if missing:
+        raise ConfigError(f'{path}: no token for {", ".join(missing)} (auth "token")')
+    return {name: raw[name] for name in wanted}
+
+
+def read_upstream_proxy_auth(path: Path) -> tuple[str, str] | None:
+    """(user, password) for the upstream proxy, sent as Basic auth.
+
+    Absent, the proxy is asked without credentials.
     """
     try:
         auth = path.read_text("utf-8").strip()
@@ -257,34 +302,11 @@ def read_upstream_proxy_auth(path: Path) -> str | None:
         return None
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from None
-    if ":" not in auth[1:]:
+    user, sep, password = auth.partition(":")
+    if not user or not sep:
         raise ConfigError(f"{path} must hold user:password on one line")
-    return auth
+    return user, password
 
-
-def read_secret(path: Path) -> str:
-    """Return the control-socket secret, generating it on first run.
-
-    A real credential: whoever reads it can approve the agent's tool calls.
-    The 0600 is best effort — Windows ignores POSIX modes, and refusing to
-    start over that would refuse to start at all.
-    """
-    try:
-        existing = path.read_text("utf-8").strip()
-        if existing:
-            return existing
-    except FileNotFoundError:
-        pass
-    token = secrets.token_urlsafe(32)
-    path.write_text(token + "\n", "utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return token
-
-
-# ------------------------------------------------------------------- storage
 
 def _write_atomic(path: Path, text: str) -> None:
     """Replace `path` in one step, so a crash mid-write cannot truncate it.
@@ -296,19 +318,97 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-@dataclass
-class DecisionStore:
-    """Stored answers, keyed by (sandbox, host, tool).
+def _write_private(path: Path, text: str) -> None:
+    """Write a credential file. The 0600 is best effort — Windows ignores
+    POSIX modes, and refusing to start over that would refuse to start at all."""
+    _write_atomic(path, text)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
-    The host is part of the key on purpose. Tool names are not unique across
+
+def read_secret(path: Path) -> str:
+    """Return the control-socket secret, generating it on first run.
+
+    A real credential: whoever reads it can approve the agent's tool calls.
+    """
+    try:
+        existing = path.read_text("utf-8").strip()
+        if existing:
+            return existing
+    except FileNotFoundError:
+        pass
+    token = secrets.token_urlsafe(32)
+    _write_private(path, token + "\n")
+    return token
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class SandboxTokens:
+    """Which sandbox a bearer token belongs to.
+
+    Only hashes are stored, so the file is harmless to read and can be re-read
+    whenever it changes: a token issued while the daemon runs works at once.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._hashes: dict[str, str] = {}
+        self._stamp: tuple[float, int] | None = None
+
+    def _read_hashes(self) -> dict[str, str]:
+        stamp = _read_file_stamp(self.path)
+        if stamp != self._stamp:
+            self._stamp = stamp
+            try:
+                raw = json.loads(self.path.read_text("utf-8")) if stamp else {}
+            except (OSError, json.JSONDecodeError) as exc:
+                # Not the last good copy, unlike the policy: a revoked token
+                # must not keep working because the file got mangled after.
+                logger.warning(f"cannot read {self.path} ({exc}); refusing every sandbox")
+                raw = {}
+            self._hashes = {
+                name: digest
+                for name, digest in (raw.items() if isinstance(raw, dict) else ())
+                if isinstance(digest, str)
+            }
+        return self._hashes
+
+    def find_sandbox(self, token: str) -> str | None:
+        digest = _hash_token(token)
+        found = None
+        for name, stored in self._read_hashes().items():
+            # compare_digest over every entry, so timing says nothing about
+            # which one (if any) matched.
+            if hmac.compare_digest(stored, digest):
+                found = name
+        return found
+
+    def issue(self, sandbox: str) -> str:
+        """Mint a token for `sandbox`, replacing any earlier one."""
+        token = secrets.token_urlsafe(32)
+        hashes = dict(self._read_hashes())
+        hashes[sandbox] = _hash_token(token)
+        _write_private(self.path, json.dumps(hashes, indent=2, sort_keys=True))
+        return token
+
+
+class DecisionStore:
+    """Stored answers, keyed by (sandbox, server, tool).
+
+    The server is part of the key on purpose. Tool names are not unique across
     MCP servers — `get_issue` exists in both Linear and GitHub — so keying on
     the name alone would let an answer given about one server silently apply to
     another.
     """
 
-    path: Path
-    audit_path: Path | None = None
-    _warned: bool = field(default=False, repr=False)
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._warned = False
 
     def _read(self) -> dict[str, Any]:
         try:
@@ -318,9 +418,7 @@ class DecisionStore:
         except Exception as exc:
             # Never fail open on an unreadable store: no stored permissions
             # means everything gets asked about, which is the safe direction.
-            # Worth saying out loud, though — silence here looks exactly like
-            # every "always" having been forgotten. Once per spell of trouble,
-            # because this runs on every gated call.
+            # Said once per spell of trouble, because this runs on every call.
             if not self._warned:
                 self._warned = True
                 logger.warning(f"cannot read {self.path} ({exc}); asking about everything")
@@ -328,57 +426,64 @@ class DecisionStore:
         self._warned = False
         return data if isinstance(data, dict) else {}
 
-    def allowed(self, sandbox: str, host: str, tool: str) -> bool:
-        entry = self._read().get(sandbox, {}).get(host, {}).get(tool)
-        return entry == "allow"
+    def _write(self, data: dict[str, Any]) -> None:
+        _write_atomic(self.path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
 
-    def remember(self, sandbox: str, host: str, tool: str) -> None:
+    def is_allowed(self, sandbox: str, server: str, tool: str) -> bool:
+        return self._read().get(sandbox, {}).get(server, {}).get(tool) == "allow"
+
+    def remember(self, sandbox: str, server: str, tool: str) -> None:
         """Record an "always" answer, merging into whatever is on disk now.
 
         Re-reading immediately before the write is what keeps edits made by
         hand, while the daemon is up, from being overwritten.
         """
         data = self._read()
-        data.setdefault(sandbox, {}).setdefault(host, {})[tool] = "allow"
-        _write_atomic(self.path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+        data.setdefault(sandbox, {}).setdefault(server, {})[tool] = "allow"
+        self._write(data)
 
-    def forget(self, sandbox: str, host: str, tool: str | None = None) -> int:
-        """Drop one stored answer, or every answer for a sandbox/host pair."""
+    def forget(self, sandbox: str, server: str, tool: str | None = None) -> int:
+        """Drop one stored answer, or every answer for a sandbox/server pair."""
         data = self._read()
-        hosts = data.get(sandbox)
-        if not isinstance(hosts, dict) or host not in hosts:
+        servers = data.get(sandbox)
+        if not isinstance(servers, dict) or server not in servers:
             return 0
-        tools = hosts[host]
+        tools = servers[server]
         if tool is None:
             removed = len(tools)
-            del hosts[host]
+            del servers[server]
         else:
             removed = 1 if tools.pop(tool, None) is not None else 0
             if not tools:
-                del hosts[host]
-        if not hosts:
+                del servers[server]
+        if not servers:
             del data[sandbox]
         if removed:
-            _write_atomic(self.path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+            self._write(data)
         return removed
 
-    def entries(self) -> list[dict[str, str]]:
+    def list_entries(self) -> list[dict[str, str]]:
         return [
-            {"sandbox": sandbox, "host": host, "tool": tool}
-            for sandbox, hosts in sorted(self._read().items())
-            if isinstance(hosts, dict)
-            for host, tools in sorted(hosts.items())
+            {"sandbox": sandbox, "server": server, "tool": tool}
+            for sandbox, servers in sorted(self._read().items())
+            if isinstance(servers, dict)
+            for server, tools in sorted(servers.items())
             if isinstance(tools, dict)
             for tool in sorted(tools)
         ]
 
-    def audit(self, **fields: Any) -> None:
-        """Append one line to the audit log. Never raises."""
-        if self.audit_path is None:
-            return
-        line = json.dumps({"at": time.time(), **fields}, ensure_ascii=False)
+
+class AuditLog:
+    """audit.jsonl: one line per call held and per decision taken."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def record(self, event: str, **fields: Any) -> None:
+        """Never raises: a full disk must not turn into a stuck call."""
+        line = json.dumps({"at": time.time(), "event": event, **fields}, ensure_ascii=False)
         try:
-            with self.audit_path.open("a", encoding="utf-8") as handle:
+            with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except OSError:
             pass

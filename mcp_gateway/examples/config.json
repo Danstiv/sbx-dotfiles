@@ -1,4 +1,8 @@
 {
-  "proxy": {"host": "127.0.0.1", "port": 8080},
-  "control": {"host": "127.0.0.1", "port": 8765}
+  "listen": {"host": "127.0.0.1", "port": 57920},
+  "control": {"host": "127.0.0.1", "port": 57921},
+  "servers": {
+    "linear": {"url": "https://mcp.linear.app/mcp", "auth": "oauth"},
+    "github": {"url": "https://api.githubcopilot.com/mcp/", "auth": "token"}
+  }
 }

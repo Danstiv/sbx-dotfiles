@@ -1,6 +1,6 @@
 """The holding pen: pending tool calls and the decisions that release them.
 
-Deliberately knows nothing about mitmproxy or websockets. A pending request is
+Deliberately knows nothing about MCP, HTTP or websockets. A pending request is
 an id and a future, owned by this object — not by the connection that displayed
 it and not by the socket that will answer it. That is what makes a client
 dropping mid-prompt a non-event: the call is still held, and the next client to
@@ -10,12 +10,15 @@ connect is handed it in the snapshot.
 import asyncio
 import itertools
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 import protocol
 
-from .config import DecisionStore, PolicyFile
+from .config import AuditLog, DecisionStore, PolicyFile
 
 
 @dataclass(frozen=True)
@@ -34,47 +37,40 @@ class Verdict:
 ALLOWED = Verdict(allowed=True)
 
 
-@dataclass
-class Pending:
+class Pending(BaseModel):
+    """A held call. Dumped as is into `request` frames, minus the future."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     id: str
     sandbox: str
-    host: str
+    server: str
     tool: str
     arguments: Any
     created_at: float
     expires_at: float
     offer_always: bool
-    future: asyncio.Future[protocol.Decision] = field(repr=False)
-
-    def payload(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "sandbox": self.sandbox,
-            "host": self.host,
-            "tool": self.tool,
-            "arguments": self.arguments,
-            "created_at": self.created_at,
-            "expires_at": self.expires_at,
-            "offer_always": self.offer_always,
-        }
+    future: asyncio.Future[protocol.Decision] = Field(exclude=True, repr=False)
 
 
 class Gate:
     def __init__(
         self,
-        policy: PolicyFile,
+        policy_file: PolicyFile,
         store: DecisionStore,
+        audit: AuditLog,
         publish: Callable[[dict[str, Any]], None],
     ) -> None:
-        self._policy = policy
+        self._policy_file = policy_file
         self._store = store
+        self._audit = audit
         self._publish = publish
         self._pending: dict[str, Pending] = {}
         self._ids = itertools.count(1)
 
-    def snapshot(self) -> list[dict[str, Any]]:
+    def list_pending(self) -> list[dict[str, Any]]:
         """Everything currently held, for a client that just connected."""
-        return [item.payload() for item in self._pending.values()]
+        return [item.model_dump() for item in self._pending.values()]
 
     def decide(
         self,
@@ -88,20 +84,23 @@ class Gate:
         settles it, and the rest are told so by the broadcast below rather than
         by an error.
         """
-        item = self._pending.pop(request_id, None)
-        if item is None:
+        item = self._pending.get(request_id)
+        # A done future with the item still here: the timeout or the agent's
+        # cancel has already fired in this loop tick, and ask() has yet to
+        # resume and clear it. That outcome stands; this answer came too late.
+        if item is None or item.future.done():
             return False
+        del self._pending[request_id]
         if decision == protocol.Decision.ALWAYS and not item.offer_always:
             decision = protocol.Decision.ONCE
         if decision == protocol.Decision.ALWAYS:
-            self._store.remember(item.sandbox, item.host, item.tool)
-        if not item.future.done():
-            item.future.set_result(decision)
-        self._store.audit(
-            event="decision",
+            self._store.remember(item.sandbox, item.server, item.tool)
+        item.future.set_result(decision)
+        self._audit.record(
+            "decision",
             request=item.id,
             sandbox=item.sandbox,
-            host=item.host,
+            server=item.server,
             tool=item.tool,
             decision=decision,
             source=source,
@@ -127,20 +126,20 @@ class Gate:
             item
             for item in self._pending.values()
             if item.offer_always
-            and (item.sandbox, item.host, item.tool)
-            == (decided.sandbox, decided.host, decided.tool)
+            and not item.future.done()
+            and (item.sandbox, item.server, item.tool)
+            == (decided.sandbox, decided.server, decided.tool)
         ]
         for item in covered:
             del self._pending[item.id]
-            if not item.future.done():
-                # ONCE, not ALWAYS: the rule is already written down, and
-                # storing it again from here would log a decision nobody made.
-                item.future.set_result(protocol.Decision.ONCE)
-            self._store.audit(
-                event="decision",
+            # ONCE, not ALWAYS: the rule is already written down, and storing
+            # it again from here would log a decision nobody made.
+            item.future.set_result(protocol.Decision.ONCE)
+            self._audit.record(
+                "decision",
                 request=item.id,
                 sandbox=item.sandbox,
-                host=item.host,
+                server=item.server,
                 tool=item.tool,
                 decision=protocol.Decision.ONCE,
                 source=protocol.Source.REMEMBERED,
@@ -154,7 +153,7 @@ class Gate:
     async def ask(
         self,
         sandbox: str,
-        host: str,
+        server: str,
         tool: str,
         arguments: Any,
     ) -> Verdict:
@@ -164,15 +163,15 @@ class Gate:
         else waits: no client attached is not an error, it just means nobody has
         answered yet, and the timeout is what eventually ends it.
         """
-        policy = self._policy.load()
-        offer_always = policy.offers_always(tool)
-        if offer_always and self._store.allowed(sandbox, host, tool):
+        policy = self._policy_file.read()
+        offer_always = not policy.is_always_asked(tool)
+        if offer_always and self._store.is_allowed(sandbox, server, tool):
             # No decision field: nobody decided anything here. The answer that
             # allowed this was given — and logged — when it was stored.
-            self._store.audit(event="auto", sandbox=sandbox, host=host, tool=tool)
+            self._audit.record("auto", sandbox=sandbox, server=server, tool=tool)
             self._publish(
                 protocol.event(
-                    protocol.Event.AUTO_ALLOWED, sandbox=sandbox, host=host, tool=tool
+                    protocol.Event.AUTO_ALLOWED, sandbox=sandbox, server=server, tool=tool
                 )
             )
             return ALLOWED
@@ -182,7 +181,7 @@ class Gate:
         item = Pending(
             id=f"r{next(self._ids)}",
             sandbox=sandbox,
-            host=host,
+            server=server,
             tool=tool,
             arguments=arguments,
             created_at=wall,
@@ -191,10 +190,10 @@ class Gate:
             future=asyncio.get_running_loop().create_future(),
         )
         self._pending[item.id] = item
-        self._store.audit(
-            event="held", request=item.id, sandbox=sandbox, host=host, tool=tool
+        self._audit.record(
+            "held", request=item.id, sandbox=sandbox, server=server, tool=tool
         )
-        self._publish(protocol.request(item.payload()))
+        self._publish(protocol.request(item.model_dump()))
 
         remaining = policy.timeout - (time.monotonic() - now)
         try:
@@ -204,15 +203,15 @@ class Gate:
             if answer == protocol.Decision.DENY:
                 return Verdict(allowed=False, refused_by=protocol.Source.CLIENT)
             return ALLOWED
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # wait_for cancelled the future; resolve the request ourselves so
             # every attached client learns why the prompt vanished.
             self._pending.pop(item.id, None)
-            self._store.audit(
-                event="decision",
+            self._audit.record(
+                "decision",
                 request=item.id,
                 sandbox=sandbox,
-                host=host,
+                server=server,
                 tool=tool,
                 decision=protocol.Decision.DENY,
                 source=protocol.Source.TIMEOUT,
@@ -222,15 +221,15 @@ class Gate:
             )
             return Verdict(allowed=False, refused_by=protocol.Source.TIMEOUT)
         except asyncio.CancelledError:
-            # The intercepted connection went away — the agent already gave up
+            # The agent's request went away — the agent already gave up
             # waiting. Forwarding now would run the tool for real while the
             # agent believes it failed, so drop it and clear the prompt.
             self._pending.pop(item.id, None)
-            self._store.audit(
-                event="decision",
+            self._audit.record(
+                "decision",
                 request=item.id,
                 sandbox=sandbox,
-                host=host,
+                server=server,
                 tool=tool,
                 decision=protocol.Decision.DENY,
                 source=protocol.Source.CANCELLED,

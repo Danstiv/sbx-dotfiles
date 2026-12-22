@@ -14,8 +14,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-import protocol
 import websockets
+
+import protocol
 from daemon.config import Config, ConfigError, read_secret
 
 RESET = "\033[0m"
@@ -93,7 +94,7 @@ class Console:
         self._settled: dict[str, asyncio.Future[str]] = {}
         self._wake = asyncio.Event()
 
-    def _stdin(self) -> asyncio.Queue[str]:
+    def _get_stdin_lines(self) -> asyncio.Queue[str]:
         if self._lines is None:
             self._lines = asyncio.Queue()
             threading.Thread(
@@ -135,7 +136,7 @@ class Console:
             else f"{YELLOW}[y] once  [n] deny{RESET}   (never remembered)"
         )
         print(f"\n  {DIM}sandbox{RESET} : {item['sandbox']}")
-        print(f"  {DIM}server {RESET} : {item['host']}")
+        print(f"  {DIM}server {RESET} : {item['server']}")
         print(f"  {BOLD}tool   {RESET} : {item['tool']}")
         print(f"  {DIM}args   {RESET} : {render_arguments(item['arguments'], self.full)}")
         print(f"  {choices} > ", end="", flush=True)
@@ -147,7 +148,7 @@ class Console:
         self._settled[item["id"]] = settled
         try:
             while True:
-                input_task = asyncio.create_task(self._stdin().get())
+                input_task = asyncio.create_task(self._get_stdin_lines().get())
                 done, _ = await asyncio.wait(
                     {input_task, settled}, return_when=asyncio.FIRST_COMPLETED
                 )
@@ -174,7 +175,7 @@ class Console:
             self._settled.pop(item["id"], None)
 
 
-async def session(url: str, secret: str, console: Console) -> None:
+async def run_session(url: str, secret: str, console: Console) -> None:
     async with websockets.connect(
         url, additional_headers={"Authorization": f"Bearer {secret}"}
     ) as ws:
@@ -198,12 +199,14 @@ async def session(url: str, secret: str, console: Console) -> None:
                 elif kind == protocol.Message.RESOLVED:
                     console.settle(message["id"], message["decision"], message["source"])
                 elif kind == protocol.Message.EVENT:
-                    if message["kind"] == protocol.Event.UNKNOWN_SANDBOX:
-                        print(
-                            f"\n  {RED}unknown sandbox{RESET}: {message.get('method')} on "
-                            f"{message['host']} at {message.get('path')}\n"
-                            f"  {DIM}add it to policy.json if this one is yours{RESET}"
+                    if message["kind"] == protocol.Event.UNAUTHORIZED:
+                        sandbox = message.get("sandbox")
+                        detail = (
+                            f"sandbox {sandbox} is not in policy.json"
+                            if sandbox
+                            else "unknown token — issue one with `-m daemon issue <sandbox>`"
                         )
+                        print(f"\n  {RED}refused{RESET}: {detail}")
                 elif kind == protocol.Message.ERROR:
                     print(f"  {DIM}{message['message']}{RESET}")
 
@@ -233,7 +236,7 @@ async def run(url: str, secret: str, full: bool) -> None:
     delay = 1.0
     while True:
         try:
-            await session(url, secret, console)
+            await run_session(url, secret, console)
             delay = 1.0
             print(f"{DIM}daemon closed the connection{RESET}")
         except (OSError, websockets.WebSocketException) as exc:
@@ -244,8 +247,8 @@ async def run(url: str, secret: str, full: bool) -> None:
         console.queue.clear()
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def main() -> int:
+    args = build_parser().parse_args()
     url, secret = args.url, args.secret
     if url is None or secret is None:
         try:
@@ -253,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as exc:
             print(f"mcp-gateway-cli: {exc}", file=sys.stderr)
             return 2
-        url = url or f"ws://{config.control_host}:{config.control_port}"
+        url = url or f"ws://{config.control.host}:{config.control.port}"
         secret = secret or read_secret(config.secret_path)
     try:
         asyncio.run(run(url, secret, args.full))

@@ -8,9 +8,9 @@ description: >-
 
 # A workload of its own rather than sbx's built-in claude kit, whose launch
 # carries --dangerously-skip-permissions and whose install hook seeds
-# settings.json with defaultMode: bypassPermissions. The network, credential
-# and MCP-registration blocks are copied from that kit's v3 spec; when sbx
-# changes them, nothing propagates here by itself.
+# settings.json with defaultMode: bypassPermissions. The network and
+# credential blocks are copied from that kit's v3 spec; when sbx changes them,
+# nothing propagates here by itself.
 
 args:
   # Handed to the dockerfile as the release to install. Bump it to update:
@@ -20,16 +20,19 @@ args:
     pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
     description: Claude Code release baked into the image
     buildArg: CLAUDE_VERSION
-  # Picked per sandbox at creation: `--kit-arg mcp=on`. sbx
-  # always provisions a gateway and injects MCP_GATEWAY_URL — there is no way
-  # to turn that off — so "off" only keeps the server out of the agent's
-  # config; the endpoint stays reachable from inside the VM.
-  mcp:
-    default: "off"
-    enum: ["on", "off"]
-    description: >-
-      Register the sbx MCP gateway with claude. "off" leaves the sandbox with
-      no MCP server configured.
+  # Per sandbox at creation, from `uv run -m daemon issue <sandbox>` on the
+  # host. Empty leaves the sandbox with no MCP server configured. The pattern
+  # is the issued token's alphabet, which also keeps it inert in the shell
+  # command it lands in.
+  mcp_token:
+    default: ""
+    pattern: '^[A-Za-z0-9_-]*$'
+    description: Bearer token for mcp_gateway on the host
+  # The gateway's "listen" port in mcp_gateway/data/config.json.
+  mcp_port:
+    default: "57920"
+    pattern: '^[0-9]+$'
+    description: Port mcp_gateway listens on, on the host
 
 provides: ["claude@${{ kit.args.version }}"]
 
@@ -57,6 +60,9 @@ capabilities:
           - bridge.claudeusercontent.com:443
           # http_player on the host, for the sound hooks — see README.
           - localhost:57919
+          # mcp_gateway on the host. Allowed whether or not a token is set:
+          # without one the gateway answers 401 and nothing more.
+          - localhost:${{ kit.args.mcp_port }}
 
   # Optional: claude runs without any binding (it falls back to /login), and
   # a required entry would warn at create on a healthy OAuth setup.
@@ -105,19 +111,19 @@ capabilities:
           env: [WORKSPACE_DIR, SANDBOX_NAME]
           description: Lay out ~/.claude before the first session reads it
         # `claude mcp add` exits 1 on an existing name (it is not an
-        # idempotent rewrite), hence `|| true`.
+        # idempotent rewrite), hence `|| true`. host.docker.internal reaches
+        # the host's localhost through the sandbox proxy, under the
+        # localhost rule above.
         - command: |
             set -e
-            [ "${{ kit.args.mcp }}" = "on" ] || exit 0
-            [ -n "$MCP_GATEWAY_URL" ] || exit 0
+            [ -n "${{ kit.args.mcp_token }}" ] || exit 0
             export PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH"
-            claude mcp add mcp-gateway "$MCP_GATEWAY_URL" \
+            claude mcp add mcp-gateway "http://host.docker.internal:${{ kit.args.mcp_port }}/mcp" \
               --transport http \
               --scope user \
-              --header "Authorization: Bearer $MCP_SENTINEL_TOKEN_NAME" || true
+              --header "Authorization: Bearer ${{ kit.args.mcp_token }}" || true
           user: agent
-          env: [MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
-          description: Register the sandbox MCP gateway with claude
+          description: Register mcp_gateway on the host with claude
       # Startup hooks run on every boot, alongside the agent rather than
       # before it.
       startup:

@@ -1,169 +1,157 @@
 # mcp_gateway
 
-An approval gate for MCP tool calls. The agent inside the sandbox runs with
-permissions switched off; every tool call it makes is confirmed here, on the
-host, before it reaches the outside world.
+An MCP gateway with an approval gate. Agents in sandboxes reach their MCP
+servers only through it; every tool call is confirmed here, on the host,
+before it reaches the outside world.
 
 ## Why not Claude Code's own permissions
 
 They are enforced inside the agent's process, in the same VM the agent
-controls. A prompt injection that can write a file and run it can talk to the
-MCP gateway directly and never pass through them. They are a guardrail against
+controls. A prompt injection that can write a file and run it can talk to an
+MCP server directly and never pass through them. They are a guardrail against
 mistakes, not a boundary against a compromised agent.
 
-This gate sits outside the VM, on the leg that every MCP call must physically
-traverse:
+This gate sits outside the VM, and it holds the upstream credentials:
 
 ```
-agent ──▶ sbx gateway ──▶ sandboxd ──▶ this daemon ──▶ MCP server
- (VM)                    (host)          (host)
+agent ──▶ host.docker.internal:57920 ──▶ this daemon ──▶ MCP servers
+ (VM)        (sandbox proxy)               (host)
 ```
 
-Docker's own MCP policy engine already evaluates every call locally — you can
-see its decisions in `sbx policy log` — but authoring rules for it requires an
-organization with AI Governance. This is the missing half.
+Linear's OAuth tokens and GitHub's personal access token never enter a
+sandbox, so a call that does not go through the daemon has nothing to
+authenticate with.
 
 ## Shape
 
 Two processes, one socket between them:
 
 ```
-        intercepted traffic                control socket (ws)
-sbx ─────────────────────────▶ daemon ◀───────────────────────── cli
-                                 │                               (or anything
-                            decisions.json                        else that
-                            audit.jsonl                           speaks JSON)
+           MCP (HTTP)                    control socket (ws)
+agents ──────────────▶ daemon ◀───────────────────────────── cli
+                         │                                   (or anything
+                    decisions.json                            else that
+                    audit.jsonl                               speaks JSON)
 ```
 
-The daemon holds the call and owns the decision. The client only displays it.
-That split is the whole point of the arrangement:
+The daemon is a [FastMCP](https://gofastmcp.com) server. Each upstream in
+`config.json` is mounted under its own name, so Linear's `ListTeams` is
+`linear_ListTeams` to the agent; a middleware holds each `tools/call` until it
+is answered.
+
+The daemon holds the call and owns the decision. The client only displays it:
 
 - **A held call outlives its audience.** Close the console mid-prompt, or lose
-  the connection, and the call stays held. Reattach and it is handed back to
-  you in the snapshot.
+  the connection, and the call stays held. Reattach and it is handed back in
+  the snapshot.
 - **Several clients may attach at once.** Whoever answers first settles it; the
-  others are told by a broadcast, so a second console can drop the prompt from
-  its screen rather than showing a stale one.
-- **No client attached is not an error.** The call simply waits, up to
-  `timeout`, and no answer counts as a refusal.
-
-Interception is mitmproxy used as a library, not as a separate `mitmdump`
-process — one thing to start, one config, and TLS, ALPN and HTTP framing stay
-somebody else's well-tested problem.
+  others are told by a broadcast, so a second console drops the prompt rather
+  than showing a stale one.
+- **No client attached is not an error.** The call waits, up to `timeout`, and
+  no answer counts as a refusal. While it waits the agent gets a progress
+  notification every 60 s — Claude Code abandons a call after 300 s of
+  silence.
 
 ## How a sandbox is identified
 
-One daemon serves every sandbox, so a server is registered with sbx's identity
-headers:
+By a bearer token issued for it:
 
 ```
-sbx mcp add linear --url https://mcp.linear.app/mcp --sandbox-identity-headers
+uv run -m daemon issue project1
 ```
 
-Each sandbox's MCP gateway then sends `X-SBX-Sandbox-ID` and
-`X-SBX-Sandbox-Name` with every request. The daemon reads the sandbox name out
-of `X-SBX-Sandbox-Name` and takes that header off before forwarding — it is a
-marker for the gate, not something the server should see; `X-SBX-Sandbox-ID`
-goes upstream as is. Decisions are then stored per sandbox, not globally.
+prints a token and stores only its hash, in `sandbox_tokens.json`. Issuing
+again replaces the old token. The file is re-read when it changes, so a new
+sandbox needs no restart.
 
-Registering a server does not yet hand it to anybody. That is a second move,
-and there are two ways to make it depending on whether the sandbox exists:
+The sandbox's name also has to be in `policy.json`, which says which servers it
+may use. A token the daemon does not know, or a sandbox the policy does not
+list, gets HTTP 401 and an `unauthorized` event on the control socket. A
+sandbox sees only its own servers' tools in `tools/list`, and a call to any
+other server is refused without asking.
 
-```
-sbx mcp load linear --sandbox project1                     # into an existing one
-sbx run --name project1 --static-mcp linear,github         # at creation
-```
+A refusal is a tool result with `isError: true`. Its text tells the agent which
+of these happened, since each calls for something different next: the user
+said no, the user did not answer in time, the tool is not available to this
+sandbox, or the tool does not exist (or its server is unreachable).
 
-`--static-mcp` takes registered server names, comma-separated.
-
-The sandbox name is what the prompt and `decisions.json` call this sandbox,
-and it has to appear in `policy.json`. An unrecognised value,
-or none at all, leaves the call unattributable: the `tools/call` is refused and
-the rest of the session is forwarded untouched, so the agent is told at the
-point it tries to act rather than by a session that never opens.
-
-A refusal is a normal JSON-RPC response carrying `isError: true` rather than an
-HTTP error, because sbx reads a 4xx from a backend as "not authorized" and
-parks the server until it is kicked with `sbx mcp load <server> --sandbox
-<name>`. The agent sees a failed tool, the connection stays healthy.
-
-Nothing about this arrangement forces the traffic through the daemon, and the
-gate cannot tell that it was skipped — see [Limits](#limits).
+Decisions are keyed by **(sandbox, server, tool)**. The server is part of the
+key because tool names are not unique across MCP servers: `get_issue` exists in
+both Linear and GitHub, and an answer about one must not apply to the other.
 
 ## Setup
 
-**1. mitmproxy's CA in the Windows root store.** The daemon uses the same
-`~/.mitmproxy` CA that `mitmdump` does, so if you have trusted it before there
-is nothing to do. Otherwise let the daemon start once to generate it, then:
-
-```
-certutil -addstore -f Root "%USERPROFILE%\.mitmproxy\mitmproxy-ca-cert.cer"
-```
-
-**2. Send sandboxd's traffic through it, and keep MCP on the local gateway.**
-Both are sbx settings rather than environment variables, so they hold whichever
-shell the daemon is started from:
-
-```powershell
-sbx settings set proxy.daemon http://127.0.0.1:8080
-sbx settings set mcp.forceLocalGateway true
-sbx daemon restart
-```
-
-The second matters as much as the first: with an entitlement to Docker's SaaS
-MCP gateway, sbx serves MCP from there and the calls never come near this
-proxy at all.
-
-`sbx mcp add` is the CLI talking to the server itself, so it works with the
-gate stopped altogether. `sbx mcp load` reaches sandboxd over IPC, and sandboxd
-has the proxy — which is why that one *fails* while the gate is down.
-
-It does mean the proxy sees *all* of sandboxd's traffic, not just MCP. Only the
-hosts in `policy.json` have their TLS terminated; everything else is tunnelled
-through untouched, which is both cheaper and none of the gate's business.
-
-**3. Register servers with `--sandbox-identity-headers`** and hand them over
-by either of the two routes above. Never dynamic mode — there the agent gets
-`mcp-find` and `mcp-add` and can attach servers of its own, with no marker and
-no decisions recorded, which defeats all of this.
-
-**4. Copy the examples:**
+**1. Copy the examples:**
 
 ```
 mkdir data
-cp examples/config.json data/config.json
-cp examples/policy.json data/policy.json
+cp examples/config.json examples/policy.json examples/upstream_tokens.json data/
 ```
 
-`policy.json` is the one place hosts are named: the gate reads it, and it is
-also what mitmproxy is told to intercept, so the two cannot drift apart.
+`config.json` names the upstream servers and how each authenticates
+(`"auth"`):
+
+- `oauth` — log in once on the host; the daemon refreshes the tokens itself:
+  ```
+  uv run -m daemon login linear
+  ```
+  It opens the browser and waits for the redirect to `localhost`, so run it
+  where the browser is. It logs in even to a server that lists its tools
+  without a token and wants one only for a call (Greptile does). A login done while the daemon runs is picked up without
+  a restart. A server with no login is refused, and `daemon.log` names the
+  command.
+- `token` — a bearer token from `upstream_tokens.json`, keyed by server name.
+  For GitHub, a fine-grained personal access token scopes better than an OAuth
+  app can.
+- `none`.
+
+A server name is lowercase letters, digits and `-`: the first `_` in
+`linear_ListTeams` is where the server name ends.
+
+**2. Issue a token per sandbox** and list the sandbox in `policy.json`:
+
+```json
+{"sandboxes": {"project1": {"servers": ["linear", "github"]}}}
+```
+
+**3. Create the sandbox with it.** The `claude-custom` kit registers the
+gateway and allows its port (see the repository README):
+
+```powershell
+sbx run ./claude-custom --name project1 --kit-arg mcp_token=<token>
+```
+
+By hand, inside a sandbox whose network policy allows `localhost:57920`:
+
+```
+claude mcp add mcp-gateway http://host.docker.internal:57920/mcp \
+  --transport http --scope user --header "Authorization: Bearer <token>"
+```
 
 ## Running
 
 ```
-uv run -m daemon        # the gate
+uv run -m daemon        # the gate, in the foreground
 uv run -m cli           # the console, in another window
 ```
 
 Python 3.14, pinned in `.python-version`; uv fetches it if the host does not
-have it, so there is nothing to install beyond uv itself.
+have it.
 
-The gate has to be up before sandboxd is, which is a window to keep alive, so
-it can also run in the background:
+In the background:
 
 ```
-uv run -m daemon -d       # start detached, return once it answers
-uv run -m daemon --status
-uv run -m daemon --stop
+uv run -m daemon start    # return once it answers
+uv run -m daemon status
+uv run -m daemon stop
 ```
 
-The daemon can run without the console attached; calls queue up and are handed
-over when a console appears. A held call looks like this:
+A held call looks like this:
 
 ```
   sandbox : project1
-  server  : mcp.linear.app
-  tool    : save_issue
+  server  : linear
+  tool    : CreateIssue
   args    : {"team": "Development", "title": "..."}
   [y] once  [a] always  [n] deny >
 ```
@@ -178,139 +166,98 @@ All of these live in `data/`, which is gitignored whole:
 
 | file | written by | what it is |
 | -- | -- | -- |
-| `config.json` | you | ports, paths — the wiring |
-| `policy.json` | you | hosts, sandboxes, always_ask, timeout |
+| `config.json` | you | ports, upstream servers, upstream proxy |
+| `policy.json` | you | sandboxes and their servers, always_ask, timeout |
+| `upstream_tokens.json` | you | a bearer token per `"auth": "token"` server |
+| `upstream_proxy_auth.txt` | you, optional | `user:password` for the upstream proxy |
+| `oauth/<server>/` | `login`, the daemon | that server's OAuth client registration and tokens |
+| `sandbox_tokens.json` | `issue` | hashes of the sandbox tokens |
 | `decisions.json` | the daemon | remembered "always" answers |
 | `secret.txt` | the daemon | control-socket token, generated on first run |
-| `tokens.json` | you, optional | a bearer token per host, attached on the way out |
-| `upstream-proxy-auth.txt` | you, optional | `user:password` for the upstream proxy |
 | `audit.jsonl` | the daemon | every call held and every decision taken |
-| `daemon.pid` | the daemon | whom `--stop` stops, written when started with `-d` |
-| `daemon.log` | the daemon | its console output when started with `-d` |
+| `daemon.pid` | the daemon | whom `stop` stops |
+| `daemon.log` | the daemon | its output when started with `start` |
 
-The split is by whether a setting can change under a running process.
-`policy.json` is consulted on every call, so it is re-read whenever it changes
-— edit it and the next call obeys, no restart. A clock checks it as well as the
-traffic, because the list of hosts to intercept is read when a connection
-opens: a newly added host would not be intercepted, so no call would arrive to
-prompt the re-read that would have allowed it. An edit that does not parse
-leaves the last good policy in force, with one line in the log.
+`policy.json` and `sandbox_tokens.json` are re-read when they change: edit the
+policy and the next call obeys. A policy edit that does not parse leaves the
+last good policy in force, with one line in the log; a token file that does
+not parse refuses everyone, so a revoked token cannot come back through it.
 
-`config.json` is the wiring the process bound to at startup: changing a port
-means restarting it. So is `tokens.json` — a credential that could change under
-a running daemon would be one more moment where it is on disk being read — and
-`upstream-proxy-auth.txt`, for the same reason.
+`config.json`, `upstream_tokens.json` and `upstream_proxy_auth.txt` are read at
+startup — ports are bound then, and each token is built into its server's
+connection — so changing them takes a restart.
+
+`config.json` and `policy.json` are checked strictly: a misspelt key is an
+error, not a setting silently ignored.
 
 ## Going out through a proxy
 
-If the host itself has to reach the internet through an HTTP proxy, name it in
+If the host has to reach the internet through an HTTP proxy, name it in
 `config.json`:
 
 ```json
-{
-  "proxy": {"host": "127.0.0.1", "port": 8080},
-  "control": {"host": "127.0.0.1", "port": 8765},
-  "upstream-proxy": "http://proxy.corp:3128"
-}
+{"upstream_proxy": "http://proxy.corp:3128"}
 ```
 
-Every outgoing connection then goes through it as a `CONNECT`: gated hosts,
-whose TLS the daemon still terminates and whose certificates it still
-verifies, and tunnelled ones alike — there is no per-host exception. If the
-proxy wants a login, put `user:password` in `data/upstream-proxy-auth.txt`; it
-is sent as Basic auth, the only scheme mitmproxy speaks to a proxy. The URL
-itself refuses credentials, so they never end up in the file that gets copied
-from `examples/`. `HTTPS_PROXY` and the Windows system proxy are not read.
+Every upstream request then goes through it — MCP traffic, OAuth discovery,
+token refresh. If the proxy wants a login, put `user:password` in
+`upstream_proxy_auth.txt`; it is sent as Basic auth. The URL itself refuses
+credentials, so they never end up in the file that gets copied from
+`examples/`. Without `upstream_proxy`, the usual `HTTPS_PROXY`/`NO_PROXY`
+variables apply, and on Windows the system proxy settings.
 
-## Authenticating without OAuth
+Upstream certificates are verified against the OS trust store (`SSL_CERT_FILE`
+replaces it); verification is never turned off.
 
-`sbx mcp add` authenticates remote servers by OAuth and nothing else, which is
-awkward for a server like GitHub's that has no dynamic client registration:
-you would have to register an OAuth application, pass `--client-id`, store a
-client secret, and accept scopes as coarse as `repo`.
+## Protocol versions
 
-The gate is already terminating TLS for that host, so it can attach the
-credential instead:
-
-```json
-{"api.githubcopilot.com": "github_pat_..."}
-```
-
-`sbx` then sees a server that never answers 401 and registers it with no OAuth
-at all. The token never enters the sandbox and never enters the sbx credential
-store — it is on the host, in one file, read once at startup. A fine-grained
-personal access token also scopes better than an OAuth app can.
-
-Holding it here is also what keeps the route non-optional for this host: a
-request that reaches the server without passing through the daemon carries no
-credential and is turned down. Registering the token as a header of sbx's own
-(`--header 'Authorization: Bearer ${secret}'`, which sbx does substitute) gives
-exactly that away.
-
-It is attached only to a request that carried a known sandbox marker. Without
-one the gate cannot say whose call it is, and an anonymous caller is not one to
-lend a credential to.
-
-Decisions are keyed by **(sandbox, host, tool)**. The host is part of the key
-because tool names are not unique across MCP servers: `get_issue` exists in
-both Linear and GitHub, and an answer about one must not apply to the other.
+The daemon speaks to each upstream in the newest MCP revision it supports and
+logs which one, once per change. On the 2026-07-28 revision, arguments a tool
+marks with `x-mcp-header` also travel as `Mcp-Param-*` request headers, and a
+server refuses a call without them; FastMCP sends them. The headers the agent
+sent are not forwarded — its `Authorization` is the sandbox token, issued for
+this gate and nobody upstream.
 
 ## The control socket
 
-`ws://127.0.0.1:8765`, JSON in both directions, one message per frame.
+`ws://127.0.0.1:57921`, JSON in both directions, one message per frame.
 Authenticate with `Authorization: Bearer <contents of secret.txt>`. The message
 shapes live in `protocol/__init__.py`, shared by both ends so they cannot
 drift; the vocabulary is `StrEnum`, so every name there is also the literal
 string on the wire.
 
 The daemon sends `hello` (with the backlog of everything currently held),
-`request`, `resolved` (carrying whether it was a client, a timeout, or the
-agent giving up), `decisions`, `event` and `error`. A client sends `decide`,
-`list_decisions` and `forget`. Writing another client — a tray icon, a phone
-notifier — means speaking those nine messages and nothing else.
+`request`, `resolved` (carrying whether it was a client, a timeout, the agent
+giving up, or an "always" given meanwhile), `decisions`, `event` and `error`.
+A client sends `decide`, `list_decisions` and `forget`. Writing another client
+— a tray icon, a phone notifier — means speaking those nine messages and
+nothing else.
 
 ## What is and is not gated
 
-Only `tools/call`. `initialize`, `tools/list`, notifications and the OAuth
-endpoints pass untouched — they carry no side effects, and blocking them would
-just break the connection. They are reported on the control socket as
-`passthrough` events, so the console can show traffic without holding it.
+Only `tools/call` is held. `initialize`, `tools/list`, notifications and the
+rest pass through, reported on the control socket as `passthrough` events.
 
-Unknown tools are refused-by-default in the sense that they are asked about:
-there is no allowlist to maintain, `decisions.json` fills itself as you work.
+There is no allowlist to maintain: an unknown tool is asked about, and
+`decisions.json` fills itself as you work.
 
-Request bodies are buffered and parsed, because a gate has to read what it
-approves; anything larger than 1 MB is refused rather than waved through — as a
-JSON-RPC server error (-32000), since nothing was parsed and so nothing shows
-the request itself to be malformed.
-Responses are never buffered — MCP answers over `text/event-stream` and may
-hold a stream open indefinitely.
+A call the agent abandons while it is held — Claude Code gives up, the
+connection drops — is never forwarded. Running it then would act behind the
+agent's back while it believes the call failed.
 
 ## Limits
 
-- **Remote (HTTP) MCP servers only.** A local stdio server does not cross the
-  network and is invisible here; give those a read-only credential instead.
-- **JSON-RPC batches are refused, not inspected.** MCP dropped batching in its
-  2025-06-18 revision, so one body is one call. A JSON array arriving anyway is
-  refused rather than forwarded: it is the one shape whose `tools/call` could
-  otherwise slip past ungated.
-- **sandboxd now depends on this daemon being up.** Its traffic all goes
-  through the proxy, so if the gate is down, image pulls stop too, not just
-  MCP.
-- **A token in `tokens.json` is reachable from inside the sandbox.** All of
-  sandboxd's traffic goes through the proxy, the sandbox's own included, so an
-  agent that speaks to a gated host with a valid sandbox marker gets the token
-  attached. `tools/call` is still held for approval; the other MCP methods are
-  not. Give the token no more than the gate is worth.
-- **A call that skips the proxy is not gated, and nothing here notices.** The
-  registered URL is the server's real one, so MCP keeps working with the daemon
-  out of the path — silently, for any server whose credential sbx holds. What
-  keeps the route in place is the two settings in step 2 of the setup, which is
-  why they are settings and not an environment variable somebody has to
-  remember. Hosts whose credential is the gate's fail closed instead.
-- **Everything rests on sbx trusting the system certificate store.** If a
-  future build pins certificates, interception stops working. That failure is
-  loud: TLS breaks rather than quietly bypassing the gate.
+- **Remote (HTTP) MCP servers only.** A local stdio server is not reachable
+  through the gateway; give those a read-only credential instead.
+- **Resources and prompts are neither filtered nor held.** Only tools are
+  per-sandbox. A sandbox can list and read every upstream's resources,
+  including those of servers its policy does not give it.
+- **One upstream identity per server.** Every sandbox's Linear calls go out
+  as the one account `login` signed in; the policy and the approval are what
+  tell sandboxes apart.
+- **A sandbox token is readable inside its sandbox** — it is in `~/.claude.json`
+  and in the kit's effective descriptor. It names the sandbox and grants
+  nothing the policy and the approval console do not.
 
 ## Tests
 
@@ -318,6 +265,6 @@ hold a stream open indefinitely.
 uv run pytest
 ```
 
-The end-to-end tests are not mocked: they issue a throwaway CA, run a real
-HTTPS server, start the real daemon, and drive it through the real proxy with a
-real HTTP client.
+The end-to-end tests are not mocked: they issue a throwaway CA, run real
+HTTPS MCP servers (one behind OAuth, one behind a bearer token), start the real
+daemon, and drive it with a real MCP client and a real approval socket.

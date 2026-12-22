@@ -4,7 +4,7 @@
 from enum import StrEnum
 from typing import Any
 
-VERSION = 1
+VERSION = 2
 
 # StrEnum throughout: these are wire values, so they have to serialise as the
 # plain strings they are, while still being a closed set the type checker can
@@ -52,12 +52,12 @@ class Message(StrEnum):
 class Event(StrEnum):
     """Traffic the gate saw but did not hold.
 
-    Purely observational, but without these an unlisted sandbox looks like
-    "MCP is broken" rather than like a line missing from the config.
+    Purely observational, but without these a sandbox missing from the policy
+    looks like "MCP is broken" rather than like a line missing from the config.
     """
 
     PASSTHROUGH = "passthrough"
-    UNKNOWN_SANDBOX = "unknown_sandbox"
+    UNAUTHORIZED = "unauthorized"
     AUTO_ALLOWED = "auto_allowed"
 
 
@@ -107,6 +107,6 @@ def list_decisions() -> dict[str, Any]:
     return {"type": Message.LIST_DECISIONS}
 
 
-def forget(sandbox: str, host: str, tool: str | None = None) -> dict[str, Any]:
+def forget(sandbox: str, server: str, tool: str | None = None) -> dict[str, Any]:
     """Drop a stored decision. Omit `tool` to drop every tool for that pair."""
-    return {"type": Message.FORGET, "sandbox": sandbox, "host": host, "tool": tool}
+    return {"type": Message.FORGET, "sandbox": sandbox, "server": server, "tool": tool}

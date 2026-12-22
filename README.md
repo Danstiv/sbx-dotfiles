@@ -71,32 +71,40 @@ cd claude-custom && docker buildx build . -f claude-custom.yaml --output type=ca
 
 The kit is its own workload rather than sbx's built-in `claude` kit (see
 [Permission mode](#permission-mode)), so what that kit provides is copied
-here from its spec: the Anthropic network allows, the credential block and the
-MCP gateway registration. Those blocks are the one place this repo has to track
+here from its spec: the Anthropic network allows and the credential block.
+Those blocks are the one place this repo has to track
 sbx releases by hand; Docker's `sandbox-kit-spec` repository carries the
 built-in kit's v3 descriptor as `examples/claude/claude.yaml`.
 
 ### MCP gateway, per sandbox
 
-That registration is behind a kit argument, chosen when the sandbox is created:
+MCP goes through [`mcp_gateway/`](mcp_gateway/README.md) on the host. A sandbox
+gets it when created with a token issued for it:
 
-```bash
-sbx run ./claude-custom --name <sandbox> --kit-arg mcp=on   # default is mcp=off
+```powershell
+cd mcp_gateway; uv run -m daemon issue <sandbox>      # prints the token
+sbx run ./claude-custom --name <sandbox> --kit-arg mcp_token=<token>
 ```
 
-By default `claude mcp add` is skipped, so the agent starts with no MCP server
-and without `mcp-find`/`mcp-add`/`code-mode`.
+The install hook registers `http://host.docker.internal:<port>/mcp` with
+claude as `mcp-gateway`, and the kit's network policy allows `localhost:<port>`.
+The port is the `mcp_port` kit argument, `57920` by default; it has to match
+`listen` in `mcp_gateway/data/config.json`. Without `mcp_token` nothing is
+registered and the agent starts with no MCP server.
 
-It is a convenience switch, not a boundary. sbx provisions a gateway for every
-sandbox and injects `MCP_GATEWAY_URL` regardless; `mcp-gateway.docker.internal`
-answers from inside the VM either way, and a network policy `deny` does not
-reach it — that host is routed by the proxy itself, outside policy evaluation.
-Docker's own documentation is explicit that MCP has no local preset equivalent
-to network policy; restricting it needs organization governance.
+The sandbox must also be listed in `mcp_gateway/data/policy.json`, which says
+which servers it may use. The token is in the sandbox's `~/.claude.json` and
+in its effective kit descriptor; it identifies the sandbox to the gateway and
+grants nothing the policy and the approval console do not.
 
-Turned on, the sandbox can also attach any server registered on the host with
-`sbx mcp add`, including one registered for a *different* sandbox — the call
-then goes out under that sandbox's identity.
+sbx still provisions its own MCP gateway for every sandbox and injects
+`MCP_GATEWAY_URL`; the kit leaves it unregistered. To leave it empty as well —
+no servers, and no `mcp-find`/`mcp-add` to attach one — create the sandbox
+with `--static-mcp none` (local sandboxes only):
+
+```powershell
+sbx run ./claude-custom --name <sandbox> --kit-arg mcp_token=<token> --static-mcp none
+```
 
 ## Notification sounds (optional, set up on the host)
 
