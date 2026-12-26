@@ -69,12 +69,10 @@ builds anything):
 cd claude-custom && docker buildx build . -f claude-custom.yaml --output type=cacheonly
 ```
 
-The kit is its own workload rather than sbx's built-in `claude` kit (see
-[Permission mode](#permission-mode)), so what that kit provides is copied
-here from its spec: the Anthropic network allows and the credential block.
-Those blocks are the one place this repo has to track
-sbx releases by hand; Docker's `sandbox-kit-spec` repository carries the
-built-in kit's v3 descriptor as `examples/claude/claude.yaml`.
+The Anthropic network allows and the credential block are copied from sbx's
+built-in `claude` kit (`examples/claude/claude.yaml` in Docker's
+`sandbox-kit-spec`), since this kit replaces it (see
+[Permission mode](#permission-mode)); they have to follow sbx releases by hand.
 
 ### MCP gateway, per sandbox
 
@@ -92,15 +90,13 @@ The port is the `mcp_port` kit argument, `57920` by default; it has to match
 `listen` in `mcp_gateway/data/config.json`. Without `mcp_token` nothing is
 registered and the agent starts with no MCP server.
 
-The sandbox must also be listed in `mcp_gateway/data/policy.json`, which says
-which servers it may use. The token is in the sandbox's `~/.claude.json` and
-in its effective kit descriptor; it identifies the sandbox to the gateway and
-grants nothing the policy and the approval console do not.
+The sandbox must also be listed in `mcp_gateway/data/policy.json`. The token
+is readable inside the sandbox; it names the sandbox and grants nothing the
+policy and the approval console do not.
 
-sbx still provisions its own MCP gateway for every sandbox and injects
-`MCP_GATEWAY_URL`; the kit leaves it unregistered. To leave it empty as well —
-no servers, and no `mcp-find`/`mcp-add` to attach one — create the sandbox
-with `--static-mcp none` (local sandboxes only):
+sbx's own per-sandbox MCP gateway stays unregistered. To empty it too (no
+servers, no `mcp-find`/`mcp-add`), add `--static-mcp none` (local sandboxes
+only):
 
 ```powershell
 sbx run ./claude-custom --name <sandbox> --kit-arg mcp_token=<token> --static-mcp none
@@ -108,27 +104,15 @@ sbx run ./claude-custom --name <sandbox> --kit-arg mcp_token=<token> --static-mc
 
 ## Notification sounds (optional, set up on the host)
 
-There is no audio inside the VM, and the sandbox blocks raw UDP/TCP at the
-network layer — the only way out is HTTP to the host. So the `Stop` and
-`PermissionRequest` hooks in the settings just POST to a small player running on
-the host. The prompt sound hangs on `PermissionRequest` because it fires the
-moment the dialog appears; `Notification`/`permission_prompt` waits for about six
-seconds without typing and never fires if you answer sooner.
+The VM has no audio, so the `Stop` and `PermissionRequest` hooks run
+`play-sound stop` / `play-sound prompt`, which POST to
+[http_player](https://github.com/25k1/http_player) on the host (its defaults:
+port `57919`, `stop.wav`, `prompt.wav`). Install and autostart it yourself; the
+kit already allows the port.
 
-Nothing for that is shipped here. If you want sounds, grab a release of
-[http_player](https://github.com/25k1/http_player) (prebuilt for Windows and
-Linux) and set it up yourself: put your `.wav` files in its `sounds/` folder,
-start it, and arrange for it to run at logon however you prefer.
-
-The port is opened by the kit (its `network-policy` capability), so no
-`sbx policy allow` is needed — for sandboxes created from the kit; an existing
-one needs the rule added by hand.
-
-The hooks are just `play-sound stop` and `play-sound prompt` — that command
-wraps the request and assumes http_player's defaults (port `57919`, sounds named
-`stop.wav` and `prompt.wav`). See the script for the rest. The stop sound is
-skipped while any of the hook input's `background_tasks` is still `running`: the
-turn ended, but the session is not done and will wake up again when they finish.
+The prompt sound is on `PermissionRequest` because `Notification` fires only
+after ~6 s of idleness. The stop sound is skipped while a background task is
+still running: the session will wake up again.
 
 ## Personal config
 
@@ -143,8 +127,10 @@ cp claude-custom/scripts/claude-settings.json.example claude-custom/scripts/clau
 ```
 
 `init-config.py` lays `CLAUDE.md` out to `~/.claude/CLAUDE.md` and deep-merges
-`claude-settings.json` into `~/.claude/settings.json` on startup; if either file
-is absent it simply skips that step (the build does not fail).
+`claude-settings.json` into `~/.claude/settings.json`; an absent file is
+skipped. `${SANDBOX_NAME}` in `CLAUDE.md` becomes the sandbox's name, so the
+agent can offer `sbx policy allow network --sandbox <name> <host>` ready to
+paste.
 
 ## Backing up / restoring ~/.claude
 
@@ -163,30 +149,17 @@ claude-restore <file>
 claude-restore -f [...]  # skip the confirmation
 ```
 
-By default the archives go to `claude-backups/` in the current directory — which
-is bind-mounted to the host, so they survive a recreate. Each run writes its own
-timestamped file, so a backup never lands on an earlier one; an existing archive
-is overwritten only when you name it explicitly. Old archives are kept until you
-delete them.
+The default directory is bind-mounted, so archives survive a recreate. Each
+run writes a new timestamped file. Compression is zstd level 10 (`ZSTD_LEVEL`);
+restore detects the format, `.tar.gz` included.
 
-Compression is zstd at level 10, overridable with `ZSTD_LEVEL`. On a ~120 MiB
-`~/.claude` that is 17 MiB in under a second, against 30 MiB and 2.4 s for gzip;
-levels above 10 buy tenths of a megabyte per extra second. `claude-restore`
-sniffs the compression instead of the extension, so `.tar.gz` archives still
-restore.
+`claude-restore` asks first (`-f` skips) and merges over `~`; for a clean
+restore, `rm -rf ~/.claude` before it.
 
-`claude-restore` extracts over `~` (merge: files from the archive overwrite,
-everything else is left alone); for a clean restore run
-`rm -rf ~/.claude && claude-restore <file>`. It names the archive with its size
-and waits for `y` first, unless called with `-f`; without a tty the empty answer
-aborts.
-
-The archive is for state — sessions, memory, `.credentials.json`. Config that
-`init-config.py` lays out from the image (`settings.json`, `CLAUDE.md`, the
-status line, the init marker) stays out of it, and `claude-restore` skips those
-paths even when an older archive carries them; otherwise a restore would put a
-previous sandbox's config over the one this image just laid out. Config
-changes belong in `claude-custom/scripts/`, not in a backup.
+Archives carry state: sessions, memory, `.credentials.json`. The config the
+image lays out (`settings.json`, `CLAUDE.md`, the status line, the init marker)
+is left out on both sides, so a restore cannot undo it. Config changes belong
+in `claude-custom/scripts/`.
 
 ## Backing up Docker state
 
@@ -200,47 +173,26 @@ docker-backup            # -> <workspace>/docker-data.tar.zst
 docker-restore           # wipes /var/lib/docker, then restores
 ```
 
-Both ask before destroying something: `docker-backup` when the destination
-archive already exists (naming its current size), `docker-restore` always
-(naming the size of the data root it is about to wipe). `-f` skips the question;
-without a tty the empty answer aborts.
+Both ask before overwriting or wiping anything (`-f` skips) and stop dockerd
+for the duration, so running containers do not survive. The archive keeps
+hardlinks and the `trusted.overlay.*` xattrs, without which deleted files
+reappear. Restoring into a newer Docker is fine, an older one is not.
 
-Both archives land in the workspace, i.e. inside the mounted repo, so
-`init-config.py` appends `claude-backups/` and `docker-data.tar.zst` to
-git's global excludes — the file `core.excludesFile` names, else
-`~/.config/git/ignore`. sbx sets that key itself when it writes the sandbox's
-`~/.gitconfig`, pointing at its own `~/.gitignore_global` (just `.sbx`), and
-with the key set git never reads `~/.config/git/ignore`.
-
-Both commands stop the daemon first and start it again afterwards (a data root copied
-from under a live dockerd has inconsistent metadata), so running containers do
-not survive. The archive keeps hardlinks and, importantly, the
-`trusted.overlay.*` xattrs that mark opaque directories — without them files
-deleted in an upper layer reappear. Restoring into a newer Docker is fine;
-downgrading is not.
+Both kinds of archive are added to git's global excludes, so they never show up
+in the repo.
 
 ## Git state in every prompt
 
-`git-context` is a `UserPromptSubmit` hook (`bin/git-context`, wired up in
-`claude-settings.json`) that keeps Claude's picture of the repo current: every
-prompt gets a `<git-state>` block with `git status --short --branch` and the
-last five commits.
-
-Outside a repo it prints nothing, and a status over 40 lines is truncated.
+`bin/git-context`, a `UserPromptSubmit` hook, appends a `<git-state>` block to
+every prompt: `git status --short --branch` and the last five commits (nothing
+outside a repo, truncated past 40 lines).
 
 ## Returning memory to the host
 
-The VM does not give memory back to Windows on its own: whatever it has read
-from disk stays in the page cache, and to the host that is memory in use. The
-balloon device's free page reporting returns every free 2 MiB block within
-about a second, so the job is to keep the cache small and the free memory
-unfragmented. Memory held by processes (dockerd, containers, the agent) stays
-either way.
-
-The kit starts `cache-trim.sh` as root on every boot. Every 30 s it reclaims up
-to 512 MiB of the coldest file cache above 1 GiB (through the root cgroup's
-`memory.reclaim`, so hot files stay cached), then compacts. The thresholds are
-the `CACHE_TRIM_*` variables at the top of the script.
+To the host, the VM's page cache is memory in use; free 2 MiB blocks go back
+within a second. So `cache-trim.sh` (started as root on every boot) reclaims,
+every 30 s, up to 512 MiB of the coldest cache above 1 GiB via
+`memory.reclaim`, then compacts. Thresholds: `CACHE_TRIM_*` in the script.
 
 To drop all of the cache at once:
 
@@ -250,25 +202,16 @@ free-mem
 
 ## Permission mode
 
-sbx's built-in `claude` kit launches `claude --dangerously-skip-permissions`
-and, during create, seeds `~/.claude/settings.json` with
-`"defaultMode": "bypassPermissions"` plus the consent keys so nothing prompts.
-A mixin can only add to a workload, never take its launch command or hooks
-away, so this kit is a workload of its own.
+sbx's built-in `claude` kit launches with `--dangerously-skip-permissions` and
+seeds `"defaultMode": "bypassPermissions"`. A mixin cannot remove either, so
+this kit is a workload of its own.
 
-sbx launches the agent from the image's `ENTRYPOINT` + `CMD`. The base image's
-`CMD` is `claude --dangerously-skip-permissions`, so the dockerfile sets
-`ENTRYPOINT ["env", "-u", "TZ", "claude"]` (see [Time zone](#time-zone)) and
-an empty `CMD`. The mode is then whatever
-`permissions.defaultMode` in `claude-settings.json` says, laid out by
-`init-config.py` as an install hook — install hooks finish during create,
-before the first session starts (startup hooks run alongside the agent, too
-late for this). `/var/log/sbx-kit-startup.log` saying `marker present, leaving
-config untouched` means the install pass did the work.
-
-Note that the permission *mode* is resolved once at session start, while `deny`
-rules and hooks are re-read from `settings.json` as it changes — so a session
-can be in the wrong mode and still enforce `Read(**/.env)`.
+The base image's `CMD` carries that flag, so the dockerfile sets
+`ENTRYPOINT ["env", "-u", "TZ", "claude"]` and an empty `CMD`. The mode is then
+`permissions.defaultMode` from `claude-settings.json`, laid out by an install
+hook, which finishes before the first session; a startup hook would be too late,
+because the mode is read once at session start (deny rules and hooks, by
+contrast, are re-read live).
 
 ## Time zone
 
@@ -287,67 +230,24 @@ every venv needs them — uv symlinks the interpreter
 ([uv#2103](https://github.com/astral-sh/uv/issues/2103)), and even
 `python -m venv --copies` still creates `lib64 -> lib`.
 
-So `bin/uv` is a wrapper: it walks up from the current directory to the nearest
-`pyproject.toml` and points `UV_PROJECT_ENVIRONMENT` at
-`~/.venvs/<repo>-<hash>`, on the VM's native filesystem. Nothing to set up —
-`uv sync` in any repo just works, and each repo gets its own environment.
-Set `UV_PROJECT_ENVIRONMENT` yourself and the wrapper stays out of the way;
-`SBX_VENV_DIR` moves where the venvs are kept. An activated venv does not switch
-it off: uv ignores `VIRTUAL_ENV` for project commands (short of `--active`) and
-would fall back to `./.venv`.
+So `bin/uv` is a wrapper that points `UV_PROJECT_ENVIRONMENT` at
+`~/.venvs/<repo>-<hash>` for whichever project uv would use. A wrapper, because
+uv reads that path only from the environment and it differs per repo, and
+because it has to work in Claude's non-interactive Bash tool too. A mount onto
+`<repo>/.venv` does not survive: renaming anything in an ancestor directory
+detaches it.
 
-`uv venv` outside a project (no `pyproject.toml` up the tree) ignores
-`UV_PROJECT_ENVIRONMENT` and creates `./.venv` — pass it a path, e.g.
-`uv venv ~/.venvs/scratch`.
-
-The visible trade-off: **there is no `./.venv` in the repo** — use `uv run`. As a
-side effect a Windows-side `.venv` in the same folder is never touched.
-
-Why a wrapper rather than something simpler: uv takes this path only from the
-environment variable (there is no `pyproject.toml` or `uv.toml` equivalent), and
-one absolute value would be shared by every repo in the sandbox. Computing it per
-invocation is also what makes it work in Claude's non-interactive Bash tool,
-where a shell function or direnv would not fire.
-
-Mounting a native directory onto `<repo>/.venv` was tried and does not work:
-renaming any file in an ancestor directory invalidates the mountpoint's dentry
-and the kernel detaches the mount (`d_invalidate` → `detach_mounts`), so a plain
-`git restore` silently kills it, after which uv writes a broken half-venv into
-the repo. Passthrough filesystems invalidate dentries because the host owns the
-truth about names; on ext4 this never happens.
-
-Recreating the sandbox wipes `~/.venvs` along with the rest of the writable
-layer; `uv sync` rebuilds them.
+- **There is no `./.venv` in the repo**: use `uv run`. A Windows-side `.venv`
+  is never touched.
+- Your own `UV_PROJECT_ENVIRONMENT` wins; `SBX_VENV_DIR` moves the venvs.
+- `uv venv` outside a project creates `./.venv`; give it a path instead.
+- A recreate wipes `~/.venvs`; `uv sync` rebuilds.
 
 ## Notes
 
-- `init-config.py` is idempotent (marker `~/.claude/.sbx-config-initialized`):
-  config edits made inside the sandbox survive a restart.
-- sbx drops its own `CLAUDE.md` into the workspace's parent directory on every
-  start (Claude reads memory files from parent directories) — generic sandbox
-  guidance, ~7k tokens in every session's context for little gain — and
-  `init-config.py` deletes it. That directory is not mounted from the host, so
-  nothing but sbx can put a file there. It is also why the kit declares no
-  `agent-context`: sbx would write it to the same file.
-- `init-config.py` also sets `hasSeenAutoDefaultNudge` in `~/.claude.json`, which
-  suppresses the "Make auto mode your default permission mode?" dialog while
-  leaving auto mode itself available. It runs ahead of the marker check, because
-  that state is answered-dialog state, not config, and a fresh VM starts without
-  it.
-- `${SANDBOX_NAME}` in the personal `CLAUDE.md` is replaced with the sandbox's
-  name (`$SANDBOX_NAME`, else the hostname) while the file is laid out. It is
-  the only placeholder, and it exists so the agent can offer
-  `sbx policy allow network --sandbox <name> <host>` ready to paste.
-- `CLAUDE_CODE_RESUME_THRESHOLD_MINUTES` (settings `env`) is set absurdly high
-  to silence the dialog `/resume` shows on an old, large session — the one
-  offering to `/compact` before continuing. It fires when the session is older
-  than 70 minutes *and* over ~100k tokens
-  (`CLAUDE_CODE_RESUME_TOKEN_THRESHOLD`), so raising either threshold is enough.
-- Env vars are set via `ENV` in the Dockerfile so Claude's non-interactive Bash
-  tool sees them too.
-- Kit `startup` hooks run on **every** sandbox start, not only at creation. The
-  kit itself, however, is captured at creation: editing `claude-custom/` does
-  not reach an existing sandbox.
-- A kit hook sees only the environment variables listed in its `env:` (plus
-  `PATH`, `HOME` and a few other baseline names). A variable a hook reads but
-  does not list is silently absent.
+- `init-config.py` runs once per sandbox (marker
+  `~/.claude/.sbx-config-initialized`), so config edited inside survives a
+  restart. It deletes the ~7k-token `CLAUDE.md` sbx drops into the workspace's
+  parent directory, and pre-answers the "make auto mode your default?" dialog.
+- `CLAUDE_CODE_RESUME_THRESHOLD_MINUTES` is set very high to silence `/resume`'s
+  offer to `/compact` an old, large session.
